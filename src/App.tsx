@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   Archive, Camera, FilePlus2, Files, FolderInput, Home, ImagePlus,
-  Languages, ScanLine, Settings, Share2, Trash2,
-  Upload, Download, RotateCw, Copy, ArrowLeft, ArrowRight,
+  Languages, ScanLine, Share2, Trash2,
+  Upload, Download, RotateCw, RotateCcw, Copy, ArrowLeft, ArrowRight,
 } from 'lucide-react'
 import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
@@ -10,7 +10,7 @@ import { exportBackup, importBackup } from './lib/backup'
 import { parsePageRange } from './lib/pdfRange'
 import { validateDocumentFile, validateImageFiles } from './lib/fileValidation'
 
-type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas' | 'ajustes'
+type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas'
 type FilterName = 'Auto' | 'Blanco y negro' | 'Grises' | 'Color' | 'Sin sombras'
 
 interface PageItem {
@@ -20,6 +20,7 @@ interface PageItem {
   url: string
   ocrText: string
   searchablePdf?: Uint8Array
+  originalBlob: Blob
 }
 
 interface DetectedCorner { x: number; y: number }
@@ -265,6 +266,7 @@ function App() {
       blob,
       url: URL.createObjectURL(blob),
       ocrText: '',
+      originalBlob: blob,
     }))
     setPages((current) => [...current, ...items])
     setSection('editar')
@@ -324,7 +326,7 @@ function App() {
     if (!pages.length) return
     setMessage(`Aplicando filtro ${filter.toLowerCase()}.`)
     const updated = await Promise.all(pages.map(async (page) => {
-      const bitmap = await createImageBitmap(page.blob)
+      const bitmap = await createImageBitmap(page.originalBlob)
       const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
       const blob = await new Promise<Blob>((resolve, reject) => {
         worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
@@ -365,6 +367,26 @@ function App() {
     }))
     setPages(updated)
     setMessage('Ajustes aplicados.')
+  }
+
+  function resetImageChanges() {
+    setPages((current) => current.map((page) => ({
+      ...page,
+      blob: page.originalBlob,
+      url: URL.createObjectURL(page.originalBlob),
+      ocrText: '',
+    })))
+    setFilter('Auto')
+    setBrightness(0)
+    setContrast(0)
+    setSaturation(1)
+    setSharpness(0)
+    setCropLeft(0)
+    setCropTop(0)
+    setCropRight(100)
+    setCropBottom(100)
+    setDetectedCorners(null)
+    setMessage('Filtros y ajustes restablecidos.')
   }
 
   async function applyCrop() {
@@ -910,6 +932,7 @@ function App() {
       blob: page.blob,
       url: URL.createObjectURL(page.blob),
       ocrText: page.ocrText,
+      originalBlob: page.blob,
       searchablePdf: page.searchablePdf
         ? new Uint8Array(await page.searchablePdf.arrayBuffer())
         : undefined,
@@ -1011,28 +1034,6 @@ function App() {
         copied.forEach((page) => result.addPage(page))
         await saveBlob(new Blob([await result.save()], { type: 'application/pdf' }), 'documento-procesado.pdf')
         setMessage(pdfTool === 'Extraer páginas' ? 'Páginas extraídas.' : 'Páginas eliminadas.')
-      } else {
-        const pdfjs = await import('pdfjs-dist')
-        const loaded = await pdfjs.getDocument({ data: await pdfFiles[0].arrayBuffer() }).promise
-        const compressed = await PDFDocument.create()
-        for (let pageNumber = 1; pageNumber <= Math.min(loaded.numPages, 50); pageNumber += 1) {
-          const pdfPage = await loaded.getPage(pageNumber)
-          const viewport = pdfPage.getViewport({ scale: 1 })
-          const canvas = document.createElement('canvas')
-          canvas.width = Math.round(viewport.width)
-          canvas.height = Math.round(viewport.height)
-          const context = canvas.getContext('2d')
-          if (!context) throw new Error('No se pudo preparar la compresión')
-          await pdfPage.render({ canvas, canvasContext: context, viewport }).promise
-          const blob = await new Promise<Blob>((resolve, reject) =>
-            canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo comprimir')), 'image/jpeg', 0.6),
-          )
-          const image = await compressed.embedJpg(await blob.arrayBuffer())
-          const page = compressed.addPage([canvas.width, canvas.height])
-          page.drawImage(image, { x: 0, y: 0, width: canvas.width, height: canvas.height })
-        }
-        await saveBlob(new Blob([await compressed.save()], { type: 'application/pdf' }), 'documento-comprimido.pdf')
-        setMessage('PDF comprimido con imágenes JPEG al 60%.')
       }
     } catch (error) {
       setMessage(error instanceof Error ? `No pude procesar el PDF: ${error.message}` : 'No pude procesar el PDF.')
@@ -1067,7 +1068,6 @@ function App() {
     { id: 'inicio', label: 'Inicio', icon: Home },
     { id: 'documentos', label: 'Documentos', icon: Files },
     { id: 'herramientas', label: 'Herramientas', icon: Archive },
-    { id: 'ajustes', label: 'Ajustes', icon: Settings },
   ]
 
   return (
@@ -1206,13 +1206,13 @@ function App() {
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2">
                 <button type="button" className="ada-secondary min-h-11" onClick={applyFilter} disabled={!pages.length}>Aplicar</button>
-                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(270)} disabled={!pages.length}>Girar CCW</button>
-                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(90)} disabled={!pages.length}><RotateCw className="mr-2 inline" size={17} /> CW</button>
-                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(180)} disabled={!pages.length}>180°</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={resetImageChanges} disabled={!pages.length}>Restablecer filtros</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(270)} disabled={!pages.length}><RotateCcw className="mr-2 inline" size={17} /> Girar a la izquierda</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(90)} disabled={!pages.length}><RotateCw className="mr-2 inline" size={17} /> Girar a la derecha</button>
               </div>
             </div>
             <div className="ada-panel mb-4 p-4">
-              <h2 className="mb-3 font-bold">Ajustar y recortar</h2>
+              <h2 className="mb-3 font-bold">Recorte y ajustes</h2>
               <label className="block text-sm">Brillo <input className="w-full" type="range" min="-100" max="100" value={brightness} onChange={(event) => setBrightness(Number(event.target.value))} /></label>
               <label className="block text-sm">Contraste <input className="w-full" type="range" min="-100" max="100" value={contrast} onChange={(event) => setContrast(Number(event.target.value))} /></label>
               <label className="block text-sm">Saturación <input className="w-full" type="range" min="0" max="2" step="0.1" value={saturation} onChange={(event) => setSaturation(Number(event.target.value))} /></label>
@@ -1304,6 +1304,20 @@ function App() {
           <main className="px-4 py-6">
             <h1 className="mb-4 text-2xl font-bold">Documentos</h1>
             <input className="ada-input mb-4" placeholder="Buscá por nombre, etiqueta o texto" value={search} onChange={(event) => setSearch(event.target.value)} />
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              <button type="button" className="ada-secondary min-h-11" onClick={() => documentRef.current?.click()}><FilePlus2 className="mr-2 inline" size={17} /> Importar documento</button>
+              <button type="button" className="ada-secondary min-h-11" onClick={createBackup}><FolderInput className="mr-2 inline" size={17} /> Exportar respaldo</button>
+              <button type="button" className="ada-secondary min-h-11" onClick={() => backupRef.current?.click()}><Upload className="mr-2 inline" size={17} /> Restaurar respaldo</button>
+              {installPrompt && (
+                <button type="button" className="ada-primary min-h-11" onClick={async () => {
+                  await installPrompt.prompt()
+                  await installPrompt.userChoice
+                  setInstallPrompt(null)
+                }}>Instalar app</button>
+              )}
+            </div>
+            <input ref={documentRef} className="hidden" type="file" accept=".pdf,.docx,.xlsx,.xls" onChange={importDocument} />
+            <input ref={backupRef} className="hidden" type="file" accept=".json,application/json" onChange={restoreBackup} />
             {filteredDocuments.length ? filteredDocuments.map((document) => (
               <article key={document.id} className="ada-panel mb-2 p-4">
                 <strong>{document.name}</strong>
@@ -1333,7 +1347,7 @@ function App() {
             <h1 className="mb-4 text-2xl font-bold">Herramientas PDF</h1>
             <div className="ada-panel mb-4 p-4">
               <div className="grid gap-2 sm:grid-cols-2">
-                {['Unir', 'Dividir', 'Extraer páginas', 'Rotar', 'Comprimir', 'Eliminar páginas'].map((tool) => (
+                {['Unir', 'Dividir', 'Extraer páginas', 'Rotar', 'Eliminar páginas'].map((tool) => (
                   <button key={tool} type="button" className={`ada-chip text-left ${pdfTool === tool ? 'active' : ''}`} onClick={() => setPdfTool(tool)}>
                     <Archive className="mr-2 inline" size={17} /> {tool}
                   </button>
@@ -1358,11 +1372,15 @@ function App() {
               )}
               {pdfTool === 'Rotar' && (
                 <div className="mt-3 grid grid-cols-3 gap-2">
-                  {([90, 270, 180] as const).map((angle) => (
-                    <button key={angle} type="button" className={`ada-chip ${pdfRotation === angle ? 'active' : ''}`} onClick={() => setPdfRotation(angle)}>
-                      {angle === 270 ? 'CCW' : `${angle}°`}
-                    </button>
-                  ))}
+                  <button type="button" className={`ada-chip ${pdfRotation === 270 ? 'active' : ''}`} onClick={() => setPdfRotation(270)}>
+                    <RotateCcw className="mr-1 inline" size={16} /> Girar a la izquierda
+                  </button>
+                  <button type="button" className={`ada-chip ${pdfRotation === 90 ? 'active' : ''}`} onClick={() => setPdfRotation(90)}>
+                    <RotateCw className="mr-1 inline" size={16} /> Girar a la derecha
+                  </button>
+                  <button type="button" className={`ada-chip ${pdfRotation === 180 ? 'active' : ''}`} onClick={() => setPdfRotation(180)}>
+                    180°
+                  </button>
                 </div>
               )}
               {pdfFiles.length > 0 && <p className="mt-3 text-sm text-slate-600">{pdfFiles.map((file) => file.name).join(', ')}</p>}
@@ -1375,36 +1393,9 @@ function App() {
           </main>
         )}
 
-        {section === 'ajustes' && (
-          <main className="px-4 py-6">
-            <h1 className="mb-4 text-2xl font-bold">Ajustes</h1>
-            <div className="ada-panel space-y-4 p-4">
-              <label className="block">
-                Idioma del OCR
-                <select className="ada-input mt-1" value={language} onChange={(event) => setLanguage(event.target.value)}>
-                  <option value="spa">Español</option>
-                  <option value="eng">Inglés</option>
-                  <option value="por">Portugués</option>
-                </select>
-              </label>
-              <button type="button" className="ada-secondary min-h-11 w-full" onClick={createBackup}><FolderInput className="mr-2 inline" size={17} /> Exportar respaldo</button>
-              <button type="button" className="ada-secondary min-h-11 w-full" onClick={() => backupRef.current?.click()}><Upload className="mr-2 inline" size={17} /> Restaurar respaldo</button>
-              <input ref={backupRef} className="hidden" type="file" accept=".json,application/json" onChange={restoreBackup} />
-              <input ref={documentRef} className="hidden" type="file" accept=".pdf,.docx,.xlsx,.xls" onChange={importDocument} />
-              <button type="button" className="ada-secondary min-h-11 w-full" onClick={() => documentRef.current?.click()}><FilePlus2 className="mr-2 inline" size={17} /> Importar documento</button>
-              {installPrompt && (
-                <button type="button" className="ada-primary min-h-11 w-full" onClick={async () => {
-                  await installPrompt.prompt()
-                  await installPrompt.userChoice
-                  setInstallPrompt(null)
-                }}>Instalar app</button>
-              )}
-            </div>
-          </main>
-        )}
       </div>
 
-      <nav className="ada-nav grid grid-cols-4" aria-label="Navegación principal">
+      <nav className="ada-nav grid grid-cols-3" aria-label="Navegación principal">
         {navItems.map(({ id, label, icon: Icon }) => (
           <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)} aria-label={label}>
             <Icon className="mx-auto mb-1" size={20} />
