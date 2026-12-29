@@ -148,6 +148,9 @@ function App() {
           const worker = await createWorker(language, 1, {
             langPath: `${import.meta.env.BASE_URL}tessdata`,
             gzip: false,
+            errorHandler: (error: unknown) => {
+              setOcrStatus(error instanceof Error ? `Error OCR: ${error.message}` : 'Error OCR')
+            },
           })
           for (const page of pending) {
             const url = URL.createObjectURL(page.blob)
@@ -509,19 +512,44 @@ function App() {
   }
 
   async function runOcr() {
-    if (!pages.length) return
-    setOcrStatus('Cargando OCR...')
+    if (!pages.length) {
+      setOcrStatus('Agregá al menos una página para reconocer.')
+      return
+    }
+    setOcrStatus(`Preparando OCR en ${language === 'spa' ? 'español' : language === 'eng' ? 'inglés' : 'portugués'}...`)
     try {
+      for (const page of pages) {
+        if (!page.blob.type.startsWith('image/')) {
+          throw new Error('La página no contiene una imagen válida.')
+        }
+      }
       const { createWorker } = await import('tesseract.js')
-      const worker = await createWorker(language, 1, {
-        langPath: `${import.meta.env.BASE_URL}tessdata`,
-        gzip: false,
-        logger: (progress: { status: string; progress: number }) => {
-          if (progress.status === 'recognizing text') {
-            setOcrStatus(`OCR: ${Math.round(progress.progress * 100)}%`)
-          }
-        },
-      })
+      let worker
+      try {
+        worker = await createWorker(language, 1, {
+          langPath: `${import.meta.env.BASE_URL}tessdata`,
+          gzip: false,
+          errorHandler: (error: unknown) => {
+            setOcrStatus(error instanceof Error ? `Error OCR: ${error.message}` : 'Error OCR')
+          },
+          logger: (progress: { status: string; progress: number }) => {
+            if (progress.status === 'recognizing text') {
+              setOcrStatus(`OCR: ${Math.round(progress.progress * 100)}%`)
+            }
+          },
+        })
+      } catch {
+        setOcrStatus('Reintentando OCR...')
+        worker = await createWorker(language, 1, {
+          langPath: `${import.meta.env.BASE_URL}tessdata`,
+          gzip: false,
+          logger: (progress: { status: string; progress: number }) => {
+            if (progress.status === 'recognizing text') {
+              setOcrStatus(`OCR: ${Math.round(progress.progress * 100)}%`)
+            }
+          },
+        })
+      }
       for (let index = 0; index < pages.length; index += 1) {
         setOcrStatus(`Procesando página ${index + 1} de ${pages.length}.`)
         const result = await worker.recognize(pages[index].url, {}, { pdf: true })
