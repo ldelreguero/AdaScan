@@ -121,6 +121,20 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (!stream || section !== 'escanear') return
+    const video = videoRef.current
+    if (!video) return
+
+    video.srcObject = stream
+    const playPromise = video.play()
+    if (playPromise) void playPromise.catch(() => undefined)
+
+    return () => {
+      if (video.srcObject === stream) video.srcObject = null
+    }
+  }, [stream, section])
+
+  useEffect(() => {
     localStorage.setItem('ada-scan-theme', theme)
     document.documentElement.style.colorScheme = theme
   }, [theme])
@@ -205,6 +219,7 @@ function App() {
   }
 
   async function startCamera() {
+    setSection('escanear')
     try {
       setMessage('Solicitando permiso para usar la cámara.')
       const media = await navigator.mediaDevices.getUserMedia({
@@ -212,11 +227,6 @@ function App() {
         audio: false,
       })
       setStream(media)
-      if (videoRef.current) {
-        videoRef.current.srcObject = media
-        await videoRef.current.play()
-      }
-      setSection('escanear')
       setMessage('Cámara activa.')
     } catch (error) {
       setSection('escanear')
@@ -228,12 +238,23 @@ function App() {
 
   function stopCamera() {
     stream?.getTracks().forEach((track) => track.stop())
+    if (videoRef.current) videoRef.current.srcObject = null
     setStream(null)
   }
 
   async function capturePhoto() {
     const video = videoRef.current
     if (!video) return
+    if (video.readyState < 2) {
+      setMessage('Esperando la vista previa de la cámara.')
+      await new Promise<void>((resolve) => {
+        const handleReady = () => {
+          video.removeEventListener('loadeddata', handleReady)
+          resolve()
+        }
+        video.addEventListener('loadeddata', handleReady, { once: true })
+      })
+    }
     const canvas = document.createElement('canvas')
     const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight))
     canvas.width = Math.round(video.videoWidth * scale)
