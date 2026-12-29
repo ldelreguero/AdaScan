@@ -1,0 +1,1314 @@
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  Archive, Camera, FilePlus2, Files, FolderInput, Home, ImagePlus,
+  Languages, ScanLine, Settings, Share2, Trash2,
+  Upload, Download, RotateCw, Copy, ArrowLeft, ArrowRight,
+} from 'lucide-react'
+import { db, type ScanDocument } from './db'
+import { normalizeSearch } from './lib/search'
+import { exportBackup, importBackup } from './lib/backup'
+import { parsePageRange } from './lib/pdfRange'
+
+type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas' | 'ajustes'
+type FilterName = 'Auto' | 'Blanco y negro' | 'Grises' | 'Color' | 'Sin sombras'
+
+interface PageItem {
+  id: string
+  name: string
+  blob: Blob
+  url: string
+  ocrText: string
+  searchablePdf?: Uint8Array
+}
+
+interface DetectedCorner { x: number; y: number }
+
+interface InstallPromptEvent extends Event {
+  prompt: () => Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+}
+
+async function saveBlob(blob: Blob, filename: string) {
+  if ('showSaveFilePicker' in window) {
+    try {
+      const handle = await (window as unknown as {
+        showSaveFilePicker: (options: {
+          suggestedName: string
+          types: Array<{ description: string; accept: Record<string, string[]> }>
+          startIn: string
+        }) => Promise<{ createWritable: () => Promise<{
+          write: (data: Blob) => Promise<void>
+          close: () => Promise<void>
+        }> }>
+      }).showSaveFilePicker({
+        suggestedName: filename,
+        types: [{ description: 'Documento', accept: { [blob.type]: [`.${filename.split('.').pop()}`] } }],
+        startIn: 'desktop',
+      })
+      const writable = await handle.createWritable()
+      await writable.write(blob)
+      await writable.close()
+      return
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
+    }
+  }
+
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+async function rotateBlob(blob: Blob, degrees: 90 | 270 | 180): Promise<Blob> {
+  const bitmap = await createImageBitmap(blob)
+  const canvas = document.createElement('canvas')
+  canvas.width = degrees === 180 ? bitmap.width : bitmap.height
+  canvas.height = degrees === 180 ? bitmap.height : bitmap.width
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('No se pudo preparar la rotación')
+  context.translate(canvas.width / 2, canvas.height / 2)
+  context.rotate(degrees === 90 ? Math.PI / 2 : degrees === 270 ? -Math.PI / 2 : Math.PI)
+  context.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2)
+  bitmap.close()
+  return await new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo girar')), 'image/jpeg', 0.92),
+  )
+}
+
+function App() {
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const documentRef = useRef<HTMLInputElement>(null)
+  const backupRef = useRef<HTMLInputElement>(null)
+  const pdfToolRef = useRef<HTMLInputElement>(null)
+  const annotationStartRef = useRef<{ x: number; y: number } | null>(null)
+  const [section, setSection] = useState<Section>('inicio')
+  const [stream, setStream] = useState<MediaStream | null>(null)
+  const [pages, setPages] = useState<PageItem[]>([])
+  const [documents, setDocuments] = useState<ScanDocument[]>([])
+  const [search, setSearch] = useState('')
+  const [language, setLanguage] = useState('spa')
+  const [filter, setFilter] = useState<FilterName>('Auto')
+  const [scanMode, setScanMode] = useState('Documento')
+  const [captureMode, setCaptureMode] = useState('Manual')
+  const [message, setMessage] = useState('')
+  const [ocrStatus, setOcrStatus] = useState('')
+  const [isDragOver, setIsDragOver] = useState(false)
+  const [filename, setFilename] = useState(`documento-${new Date().toISOString().slice(0, 10)}.pdf`)
+  const [format, setFormat] = useState('PDF')
+  const [showIntro, setShowIntro] = useState(() => localStorage.getItem('ada-scan-intro') !== 'seen')
+  const [pdfTool, setPdfTool] = useState('Unir')
+  const [pdfFiles, setPdfFiles] = useState<File[]>([])
+  const [pageRange, setPageRange] = useState('')
+  const [pdfRotation, setPdfRotation] = useState<90 | 270 | 180>(90)
+  const [activePageIndex, setActivePageIndex] = useState(0)
+  const [brightness, setBrightness] = useState(0)
+  const [contrast, setContrast] = useState(0)
+  const [saturation, setSaturation] = useState(1)
+  const [sharpness, setSharpness] = useState(0)
+  const [cropLeft, setCropLeft] = useState(0)
+  const [cropTop, setCropTop] = useState(0)
+  const [cropRight, setCropRight] = useState(100)
+  const [cropBottom, setCropBottom] = useState(100)
+  const [password, setPassword] = useState('')
+  const [annotationCanvasRef, setAnnotationCanvasRef] = useState<HTMLCanvasElement | null>(null)
+  const [annotationMode, setAnnotationMode] = useState<'texto' | 'flecha' | 'rectangulo' | 'circulo'>('texto')
+  const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
+  const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null)
+  const [gpsConsent, setGpsConsent] = useState(false)
+
+  useEffect(() => {
+    void db.documentos.toArray().then(setDocuments)
+    return () => stream?.getTracks().forEach((track) => track.stop())
+  }, [])
+
+  useEffect(() => {
+    const handler = (event: Event) => {
+      event.preventDefault()
+      setInstallPrompt(event as InstallPromptEvent)
+    }
+    window.addEventListener('beforeinstallprompt', handler)
+    return () => window.removeEventListener('beforeinstallprompt', handler)
+  }, [])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void db.paginas.where('ocrStatus').equals('pending').toArray().then(async (pending) => {
+        if (!pending.length) return
+        try {
+          const { createWorker } = await import('tesseract.js')
+          const worker = await createWorker(language, 1, {
+            langPath: `${import.meta.env.BASE_URL}tessdata`,
+            gzip: false,
+          })
+          for (const page of pending) {
+            const url = URL.createObjectURL(page.blob)
+            const result = await worker.recognize(url)
+            URL.revokeObjectURL(url)
+            await db.paginas.update(page.id!, { ocrText: result.data.text, ocrStatus: 'done' })
+          }
+          await worker.terminate()
+          setOcrStatus('OCR diferido completado.')
+        } catch (error) {
+          setOcrStatus(error instanceof Error ? error.message : 'No pude completar el OCR diferido.')
+        }
+      })
+    }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [language])
+
+  useEffect(() => {
+    if (!stream || captureMode !== 'Automática') return
+    const timer = window.setTimeout(() => {
+      void capturePhoto()
+    }, 2500)
+    return () => window.clearTimeout(timer)
+  }, [stream, captureMode])
+
+  function startIntro() {
+    localStorage.setItem('ada-scan-intro', 'seen')
+    setShowIntro(false)
+  }
+
+  async function startCamera() {
+    try {
+      setMessage('Solicitando permiso para usar la cámara.')
+      const media = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 } },
+        audio: false,
+      })
+      setStream(media)
+      if (videoRef.current) {
+        videoRef.current.srcObject = media
+        await videoRef.current.play()
+      }
+      setSection('escanear')
+      setMessage('Cámara activa.')
+    } catch (error) {
+      setSection('escanear')
+      setMessage(error instanceof Error
+        ? 'Necesito permiso para usar la cámara. También podés subir una imagen.'
+        : 'Necesito permiso para usar la cámara. También podés subir una imagen.')
+    }
+  }
+
+  function stopCamera() {
+    stream?.getTracks().forEach((track) => track.stop())
+    setStream(null)
+  }
+
+  async function capturePhoto() {
+    const video = videoRef.current
+    if (!video) return
+    const canvas = document.createElement('canvas')
+    const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight))
+    canvas.width = Math.round(video.videoWidth * scale)
+    canvas.height = Math.round(video.videoHeight * scale)
+    const context = canvas.getContext('2d')
+    if (!context) return
+    context.drawImage(video, 0, 0, canvas.width, canvas.height)
+    const blob = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo capturar')), 'image/jpeg', 0.92),
+    )
+    addBlobs([blob])
+  }
+
+  function addBlobs(blobs: Blob[]) {
+    const items = blobs.filter((blob) => blob.type.startsWith('image/')).map((blob, index) => ({
+      id: crypto.randomUUID(),
+      name: `Página ${pages.length + index + 1}`,
+      blob,
+      url: URL.createObjectURL(blob),
+      ocrText: '',
+    }))
+    setPages((current) => [...current, ...items])
+    setSection('editar')
+  }
+
+  function onFiles(event: ChangeEvent<HTMLInputElement>) {
+    if (event.target.files) addBlobs(Array.from(event.target.files))
+  }
+
+  function onDrop(event: DragEvent<HTMLDivElement>) {
+    event.preventDefault()
+    setIsDragOver(false)
+    addBlobs(Array.from(event.dataTransfer.files))
+  }
+
+  function removePage(id: string) {
+    setPages((current) => current.filter((page) => page.id !== id))
+  }
+
+  function duplicatePage(id: string) {
+    setPages((current) => {
+      const index = current.findIndex((item) => item.id === id)
+      if (index < 0) return current
+      const page = current[index]
+      const copy = { ...page, id: crypto.randomUUID(), url: URL.createObjectURL(page.blob) }
+      const next = [...current]
+      next.splice(index + 1, 0, copy)
+      return next
+    })
+  }
+
+  function movePage(index: number, offset: number) {
+    setPages((current) => {
+      const target = index + offset
+      if (target < 0 || target >= current.length) return current
+      const next = [...current]
+      ;[next[index], next[target]] = [next[target], next[index]]
+      return next
+    })
+  }
+
+  async function applyFilter() {
+    if (!pages.length) return
+    setMessage(`Aplicando filtro ${filter.toLowerCase()}.`)
+    const updated = await Promise.all(pages.map(async (page) => {
+      const bitmap = await createImageBitmap(page.blob)
+      const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
+          worker.terminate()
+          if (event.data.ok && event.data.blob) resolve(event.data.blob)
+          else reject(new Error(event.data.error ?? 'No se pudo aplicar el filtro'))
+        }
+        worker.postMessage({ type: 'filter', bitmap, filter }, [bitmap])
+      })
+      return { ...page, blob, url: URL.createObjectURL(blob), ocrText: '' }
+    }))
+    setPages(updated)
+    setMessage('Filtro aplicado.')
+  }
+
+  async function applyAdjustments() {
+    if (!pages.length) return
+    setMessage('Aplicando ajustes.')
+    const updated = await Promise.all(pages.map(async (page) => {
+      const bitmap = await createImageBitmap(page.blob)
+      const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
+          worker.terminate()
+          if (event.data.ok && event.data.blob) resolve(event.data.blob)
+          else reject(new Error(event.data.error ?? 'No se pudo ajustar'))
+        }
+        worker.postMessage({
+          type: 'adjust',
+          bitmap,
+          brightness,
+          contrast,
+          saturation,
+          sharpness,
+        }, [bitmap])
+      })
+      return { ...page, blob, url: URL.createObjectURL(blob), ocrText: '' }
+    }))
+    setPages(updated)
+    setMessage('Ajustes aplicados.')
+  }
+
+  async function applyCrop() {
+    if (!pages.length) return
+    const page = pages[activePageIndex]
+    if (!page) return
+    const updated = await Promise.all(pages.map(async (item) => {
+      if (item.id !== page.id) return item
+      const bitmap = await createImageBitmap(page.blob)
+      const left = Math.max(0, cropLeft)
+      const top = Math.max(0, cropTop)
+      const right = Math.min(100, cropRight)
+      const bottom = Math.min(100, cropBottom)
+      const sx = Math.round(bitmap.width * left / 100)
+      const sy = Math.round(bitmap.height * top / 100)
+      const sw = Math.max(1, Math.round(bitmap.width * (right - left) / 100))
+      const sh = Math.max(1, Math.round(bitmap.height * (bottom - top) / 100))
+      if (sw >= bitmap.width && sh >= bitmap.height) return page
+      const canvas = document.createElement('canvas')
+      canvas.width = sw
+      canvas.height = sh
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('No se pudo preparar el recorte')
+      context.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh)
+      bitmap.close()
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo recortar')), 'image/jpeg', 0.92),
+      )
+      return { ...page, blob, url: URL.createObjectURL(blob), ocrText: '' }
+    }))
+    setPages(updated)
+    setCropLeft(0)
+    setCropTop(0)
+    setCropRight(100)
+    setCropBottom(100)
+    setMessage('Página recortada.')
+  }
+
+  async function detectDocumentBounds() {
+    const page = pages[activePageIndex]
+    if (!page) return
+    setMessage('Detectando bordes con OpenCV...')
+    try {
+      const bitmap = await createImageBitmap(page.blob)
+      const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
+      const result = await new Promise<{ corners: DetectedCorner[] | null }>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null; error?: string }>) => {
+          worker.terminate()
+          if (event.data.ok) resolve({ corners: event.data.corners ?? null })
+          else reject(new Error(event.data.error ?? 'No se pudieron detectar los bordes'))
+        }
+        worker.postMessage({ type: 'detect', bitmap }, [bitmap])
+      })
+      if (!result.corners) {
+        setCropLeft(5)
+        setCropTop(5)
+        setCropRight(95)
+        setCropBottom(95)
+        setDetectedCorners(null)
+        setMessage('No encontré bordes claros. Ajustá el recorte manual.')
+        return
+      }
+      setDetectedCorners(result.corners)
+      setMessage('Bordes detectados. Aplicá la perspectiva corregida.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No pude detectar los bordes.')
+    }
+  }
+
+  async function applyPerspective() {
+    const page = pages[activePageIndex]
+    if (!page || !detectedCorners) return
+    setMessage('Corrigiendo perspectiva.')
+    try {
+      const bitmap = await createImageBitmap(page.blob)
+      const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
+          worker.terminate()
+          if (event.data.ok && event.data.blob) resolve(event.data.blob)
+          else reject(new Error(event.data.error ?? 'No se pudo corregir la perspectiva'))
+        }
+        worker.postMessage({ type: 'warp', bitmap, corners: detectedCorners }, [bitmap])
+      })
+      setPages((current) => current.map((item, index) =>
+        index === activePageIndex ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
+      ))
+      setDetectedCorners(null)
+      setMessage('Perspectiva corregida.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No pude corregir la perspectiva.')
+    }
+  }
+
+  function usePageAsIs() {
+    setCropLeft(0)
+    setCropTop(0)
+    setCropRight(100)
+    setCropBottom(100)
+    setMessage('Se usará la página como está.')
+  }
+
+  function getCanvasPoint(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return {
+      x: (event.clientX - rect.left) * event.currentTarget.width / rect.width,
+      y: (event.clientY - rect.top) * event.currentTarget.height / rect.height,
+    }
+  }
+
+  function startAnnotation(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const point = getCanvasPoint(event)
+    event.currentTarget.setPointerCapture(event.pointerId)
+    if (annotationMode === 'texto') {
+      const text = window.prompt('Texto de la anotación')
+      if (!text) return
+      const context = event.currentTarget.getContext('2d')
+      if (!context) return
+      context.fillStyle = '#A3342B'
+      context.font = '28px "IBM Plex Sans", sans-serif'
+      context.fillText(text, point.x, point.y)
+      return
+    }
+    annotationStartRef.current = point
+  }
+
+  function finishAnnotation(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const start = annotationStartRef.current
+    if (!start) return
+    const end = getCanvasPoint(event)
+    const context = event.currentTarget.getContext('2d')
+    if (!context) return
+    context.strokeStyle = '#A3342B'
+    context.lineWidth = 4
+    context.beginPath()
+    if (annotationMode === 'rectangulo') {
+      context.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y)
+    } else if (annotationMode === 'circulo') {
+      const radiusX = Math.abs(end.x - start.x) / 2
+      const radiusY = Math.abs(end.y - start.y) / 2
+      context.ellipse((start.x + end.x) / 2, (start.y + end.y) / 2, radiusX, radiusY, 0, 0, Math.PI * 2)
+      context.stroke()
+    } else if (annotationMode === 'flecha') {
+      context.moveTo(start.x, start.y)
+      context.lineTo(end.x, end.y)
+      const angle = Math.atan2(end.y - start.y, end.x - start.x)
+      context.lineTo(end.x - 18 * Math.cos(angle - Math.PI / 6), end.y - 18 * Math.sin(angle - Math.PI / 6))
+      context.moveTo(end.x, end.y)
+      context.lineTo(end.x - 18 * Math.cos(angle + Math.PI / 6), end.y - 18 * Math.sin(angle + Math.PI / 6))
+      context.stroke()
+    }
+    annotationStartRef.current = null
+  }
+
+  async function applyAnnotations() {
+    if (!annotationCanvasRef || !pages[activePageIndex]) return
+    const page = pages[activePageIndex]
+    const bitmap = await createImageBitmap(page.blob)
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const context = canvas.getContext('2d')
+    if (!context) return
+    context.drawImage(bitmap, 0, 0)
+    const overlay = document.createElement('canvas')
+    overlay.width = bitmap.width
+    overlay.height = bitmap.height
+    const overlayContext = overlay.getContext('2d')
+    if (!overlayContext) return
+    overlayContext.drawImage(annotationCanvasRef, 0, 0, bitmap.width, bitmap.height)
+    context.drawImage(overlay, 0, 0)
+    bitmap.close()
+    const blob = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudieron aplicar las anotaciones')), 'image/jpeg', 0.92),
+    )
+    setPages((current) => current.map((item, index) =>
+      index === activePageIndex ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
+    ))
+    const clear = annotationCanvasRef.getContext('2d')
+    clear?.clearRect(0, 0, annotationCanvasRef.width, annotationCanvasRef.height)
+    setMessage('Anotaciones aplicadas.')
+  }
+
+  async function rotateSelected(degrees: 90 | 270 | 180) {
+    if (!pages.length) return
+    const index = activePageIndex
+    const page = pages[index]
+    const blob = await rotateBlob(page.blob, degrees)
+    setPages((current) => current.map((item, itemIndex) =>
+      itemIndex === index ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
+    ))
+  }
+
+  async function runOcr() {
+    if (!pages.length) return
+    setOcrStatus('Cargando OCR...')
+    try {
+      const { createWorker } = await import('tesseract.js')
+      const worker = await createWorker(language, 1, {
+        langPath: `${import.meta.env.BASE_URL}tessdata`,
+        gzip: false,
+        logger: (progress: { status: string; progress: number }) => {
+          if (progress.status === 'recognizing text') {
+            setOcrStatus(`OCR: ${Math.round(progress.progress * 100)}%`)
+          }
+        },
+      })
+      for (let index = 0; index < pages.length; index += 1) {
+        setOcrStatus(`Procesando página ${index + 1} de ${pages.length}.`)
+        const result = await worker.recognize(pages[index].url, {}, { pdf: true })
+        setPages((current) => current.map((item, itemIndex) =>
+          itemIndex === index ? {
+            ...item,
+            ocrText: result.data.text,
+            searchablePdf: result.data.pdf ? new Uint8Array(result.data.pdf) : undefined,
+          } : item,
+        ))
+      }
+      await worker.terminate()
+      setOcrStatus('Reconocimiento completado.')
+    } catch (error) {
+      setOcrStatus(error instanceof Error ? error.message : 'No pude reconocer el texto.')
+    }
+  }
+
+  async function createPdfBlob(): Promise<Blob | null> {
+    if (!pages.length) return null
+    setMessage('Generando PDF.')
+    const pdfLib = await import('@pdfme/pdf-lib')
+    const { PDFDocument } = pdfLib
+    const pdf = await PDFDocument.create()
+    for (const page of pages) {
+      if (page.searchablePdf) {
+        const searchable = await PDFDocument.load(page.searchablePdf)
+        const [copied] = await pdf.copyPages(searchable, [0])
+        pdf.addPage(copied)
+        continue
+      }
+      const bytes = await page.blob.arrayBuffer()
+      const image = page.blob.type === 'image/png'
+        ? await pdf.embedPng(bytes)
+        : await pdf.embedJpg(bytes)
+      const size = image.scale(1)
+      const pdfPage = pdf.addPage([size.width, size.height])
+      pdfPage.drawImage(image, { x: 0, y: 0, width: size.width, height: size.height })
+      if (page.ocrText) {
+        const pdfLib = await import('@pdfme/pdf-lib')
+        const font = await pdf.embedFont(pdfLib.StandardFonts.Helvetica)
+        const lines = page.ocrText.split('\n')
+        let y = size.height - 18
+        for (const line of lines) {
+          if (!line) continue
+          for (let index = 0; index < line.length; index += 100) {
+            pdfPage.drawText(line.slice(index, index + 100), {
+              x: 18,
+              y,
+              size: 1,
+              font,
+              opacity: 0,
+            })
+            y -= 2
+            if (y < 10) break
+          }
+          if (y < 10) break
+        }
+      }
+    }
+    pdf.setTitle(filename.replace(/\.[^.]+$/, '') || 'Documento Ada Scan')
+    pdf.setCreationDate(new Date())
+    pdf.setModificationDate(new Date())
+    if (gpsConsent && navigator.geolocation) {
+      try {
+        const position = await new Promise<GeolocationPosition>((resolve, reject) =>
+          navigator.geolocation.getCurrentPosition(resolve, reject, { maximumAge: 60000, timeout: 5000 }),
+        )
+        pdf.setSubject(`GPS: ${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`)
+      } catch {
+        setMessage('No pude obtener la ubicación. El PDF se generará sin coordenadas.')
+      }
+    }
+    const bytes = await pdf.save({ useObjectStreams: false })
+    if (password) {
+      const [{ configure, lock }, pdfLib] = await Promise.all([
+        import('pdf-lib-encrypt'),
+        import('@pdfme/pdf-lib'),
+      ])
+      configure(pdfLib)
+      const encrypted = await lock(bytes, password, { algo: 'aes256' })
+      return new Blob([encrypted], { type: 'application/pdf' })
+    }
+    return new Blob([bytes], { type: 'application/pdf' })
+  }
+
+  async function exportPdf() {
+    const blob = await createPdfBlob()
+    if (!blob) return
+    await saveBlob(blob, filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
+    setMessage('PDF generado.')
+  }
+
+  async function exportAllImages(type: 'image/jpeg' | 'image/png') {
+    if (!pages.length) return
+    const JSZip = (await import('jszip')).default
+    const zip = new JSZip()
+    for (let index = 0; index < pages.length; index += 1) {
+      const bitmap = await createImageBitmap(pages[index].blob)
+      const canvas = document.createElement('canvas')
+      canvas.width = bitmap.width
+      canvas.height = bitmap.height
+      canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
+      bitmap.close()
+      const blob = await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo exportar')), type, 0.92),
+      )
+      zip.file(`pagina-${index + 1}.${type === 'image/png' ? 'png' : 'jpg'}`, await blob.arrayBuffer())
+    }
+    const blob = await zip.generateAsync({ type: 'blob' })
+    await saveBlob(blob, `${filename.replace(/\.[^.]+$/, '')}-imagenes.zip`)
+  }
+
+  async function exportText() {
+    const text = pages.map((page, index) => `Página ${index + 1}\n${page.ocrText}`).join('\n\n')
+    await saveBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${filename.replace(/\.[^.]+$/, '')}.txt`)
+  }
+
+  async function exportDocx() {
+    const { Document, Packer, Paragraph, TextRun, ImageRun } = await import('docx')
+    const children = []
+    for (let index = 0; index < pages.length; index += 1) {
+      const page = pages[index]
+      children.push(new Paragraph({
+        children: [new TextRun({ text: `Página ${index + 1}`, bold: true, size: 32 })],
+      }))
+      for (const line of page.ocrText.split('\n').filter(Boolean)) {
+        children.push(new Paragraph({ children: [new TextRun({ text: line, size: 24 })] }))
+      }
+      const bytes = new Uint8Array(await page.blob.arrayBuffer())
+      children.push(new Paragraph({
+        children: [new ImageRun({ data: bytes, type: 'jpg', transformation: { width: 320, height: 440 } })],
+      }))
+    }
+    const document = new Document({ sections: [{ children }] })
+    const blob = await Packer.toBlob(document)
+    await saveBlob(blob, `${filename.replace(/\.[^.]+$/, '')}.docx`)
+  }
+
+  async function exportXlsx() {
+    const XLSX = await import('xlsx')
+    const rows = pages.map((page, index) => ({
+      Página: index + 1,
+      Texto: page.ocrText,
+    }))
+    const worksheet = XLSX.utils.json_to_sheet(rows)
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'OCR')
+    const buffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' })
+    await saveBlob(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `${filename.replace(/\.[^.]+$/, '')}.xlsx`)
+  }
+
+  async function shareExport() {
+    const blob = await createPdfBlob()
+    if (!blob) return
+    const file = new File([blob], filename.endsWith('.pdf') ? filename : `${filename}.pdf`, { type: 'application/pdf' })
+    if (navigator.share && (!navigator.canShare || navigator.canShare({ files: [file] }))) {
+      try {
+        await navigator.share({ files: [file], title: 'Ada Scan', text: 'Documento exportado desde Ada Scan.' })
+        setMessage('Archivo compartido.')
+        return
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+      }
+    }
+    await saveBlob(blob, file.name)
+    setMessage('El archivo se descargó. En este navegador podés compartirlo desde Descargas.')
+  }
+
+  async function saveDocument() {
+    if (!pages.length) return
+    const now = Date.now()
+    const documentId = await db.documentos.add({
+      name: filename.replace(/\.[^.]+$/, '') || `Documento ${new Date().toLocaleDateString('es')}`,
+      createdAt: now,
+      updatedAt: now,
+      folder: 'General',
+      tags: [],
+      ocrText: pages.map((page) => page.ocrText).join('\n'),
+      thumbnail: pages[0].blob,
+    })
+    await db.paginas.bulkAdd(pages.map((page, position) => ({
+      documentId,
+      position,
+      blob: page.blob,
+      ocrText: page.ocrText,
+      ocrStatus: page.ocrText ? 'done' : 'pending',
+    })))
+    setDocuments(await db.documentos.toArray())
+    setMessage('Documento guardado en la biblioteca local.')
+  }
+
+  async function importDocument(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    const extension = file.name.split('.').pop()?.toLowerCase()
+    setMessage(`Importando ${file.name}.`)
+    try {
+      let extractedText = ''
+      if (extension === 'pdf') {
+        const pdfjs = await import('pdfjs-dist')
+        const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise
+        for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+          const page = await pdf.getPage(pageNumber)
+          const content = await page.getTextContent()
+          extractedText += content.items.map((item) => 'str' in item ? item.str : '').join(' ') + '\n'
+        }
+        if (extractedText.trim().length < 50 && window.confirm('Este PDF parece escaneado. ¿Querés reconocer su texto?')) {
+          const { createWorker } = await import('tesseract.js')
+          const worker = await createWorker(language, 1, {
+            langPath: `${import.meta.env.BASE_URL}tessdata`,
+            gzip: false,
+          })
+          extractedText = ''
+          for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+            setMessage(`Procesando página ${pageNumber} de ${pdf.numPages}.`)
+            const page = await pdf.getPage(pageNumber)
+            const viewport = page.getViewport({ scale: 1.5 })
+            const canvas = document.createElement('canvas')
+            canvas.width = viewport.width
+            canvas.height = viewport.height
+            const context = canvas.getContext('2d')
+            if (!context) throw new Error('No se pudo preparar el renderizado')
+            await page.render({ canvas, canvasContext: context, viewport }).promise
+            const result = await worker.recognize(canvas)
+            extractedText += `Página ${pageNumber}\n${result.data.text}\n\n`
+          }
+          await worker.terminate()
+        } else if (extractedText.trim().length < 50) {
+          setMessage('Este PDF parece escaneado. ¿Querés reconocer su texto?')
+        }
+      } else if (extension === 'docx') {
+        const mammoth = await import('mammoth')
+        extractedText = (await mammoth.extractRawText({ arrayBuffer: await file.arrayBuffer() })).value
+      } else if (extension === 'xlsx' || extension === 'xls') {
+        const XLSX = await import('xlsx')
+        const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' })
+        extractedText = workbook.SheetNames.map((sheetName) => XLSX.utils.sheet_to_csv(workbook.Sheets[sheetName])).join('\n\n')
+      } else {
+        throw new Error('Formato no admitido')
+      }
+      const now = Date.now()
+      const documentId = await db.documentos.add({
+        name: file.name,
+        createdAt: now,
+        updatedAt: now,
+        folder: 'Importados',
+        tags: [extension ?? 'archivo'],
+        ocrText: extractedText,
+      })
+      await db.archivos.add({
+        documentId,
+        name: file.name,
+        type: file.type || `application/${extension}`,
+        blob: file,
+      })
+      setDocuments(await db.documentos.toArray())
+      setSection('documentos')
+    } catch (error) {
+      setMessage(error instanceof Error ? `No pude importar: ${error.message}` : 'No pude importar el archivo.')
+    }
+  }
+
+  async function createBackup() {
+    await saveBlob(await exportBackup(), `ada-scan-backup-${new Date().toISOString().slice(0, 10)}.json`)
+  }
+
+  async function restoreBackup(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file || !window.confirm('Restaurar reemplaza los documentos actuales.')) return
+    try {
+      await importBackup(file)
+      setDocuments(await db.documentos.toArray())
+      setMessage('Backup restaurado.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No pude restaurar el respaldo.')
+    }
+  }
+
+  async function renameDocument(document: ScanDocument) {
+    const name = window.prompt('Nuevo nombre', document.name)
+    if (!name?.trim()) return
+    await db.documentos.update(document.id!, { name: name.trim(), updatedAt: Date.now() })
+    setDocuments(await db.documentos.toArray())
+  }
+
+  async function deleteDocument(document: ScanDocument) {
+    if (!window.confirm('¿Eliminar este documento? No se puede deshacer.')) return
+    await db.transaction('rw', db.documentos, db.paginas, db.archivos, async () => {
+      await db.documentos.delete(document.id!)
+      await db.paginas.where('documentId').equals(document.id!).delete()
+      await db.archivos.where('documentId').equals(document.id!).delete()
+    })
+    setDocuments(await db.documentos.toArray())
+  }
+
+  async function openDocument(document: ScanDocument) {
+    const storedPages = await db.paginas.where('documentId').equals(document.id!).sortBy('position')
+    const loadedPages = storedPages.map((page) => ({
+      id: crypto.randomUUID(),
+      name: `Página ${page.position + 1}`,
+      blob: page.blob,
+      url: URL.createObjectURL(page.blob),
+      ocrText: page.ocrText,
+    }))
+    setPages(loadedPages)
+    setActivePageIndex(0)
+    setFilename(document.name)
+    setSection('editar')
+  }
+
+  async function exportSelectedFormat() {
+    if (format === 'PDF') await exportPdf()
+    else if (format === 'TXT') await exportText()
+    else if (format === 'JPG') await exportAllImages('image/jpeg')
+    else if (format === 'PNG') await exportAllImages('image/png')
+    else if (format === 'DOCX') await exportDocx()
+    else if (format === 'XLSX') await exportXlsx()
+  }
+
+  async function applyPdfTool() {
+    if (pdfTool === 'Unir' && pdfFiles.length < 2) {
+      setMessage('Seleccioná al menos 2 PDFs para unir.')
+      return
+    }
+    if (pdfTool !== 'Unir' && pdfFiles.length !== 1) {
+      setMessage('Seleccioná un PDF para esta operación.')
+      return
+    }
+    if (pdfFiles.reduce((count, file) => count + file.size, 0) > 100 * 1024 * 1024) {
+      setMessage('El archivo supera el límite seguro de procesamiento.')
+      return
+    }
+
+    try {
+      const { PDFDocument, degrees } = await import('@pdfme/pdf-lib')
+      if (pdfTool === 'Unir') {
+        const merged = await PDFDocument.create()
+        let totalPages = 0
+        for (const file of pdfFiles) {
+          const source = await PDFDocument.load(await file.arrayBuffer())
+          if (source.getPageCount() + totalPages > 50) {
+            setMessage('Podés unir hasta 50 páginas por vez.')
+            return
+          }
+          const copied = await merged.copyPages(source, source.getPageIndices())
+          copied.forEach((page) => merged.addPage(page))
+          totalPages += source.getPageCount()
+        }
+        await saveBlob(new Blob([await merged.save()], { type: 'application/pdf' }), 'documento-unido.pdf')
+        setMessage('PDF unido.')
+        return
+      }
+
+      const source = await PDFDocument.load(await pdfFiles[0].arrayBuffer())
+      if (source.getPageCount() > 50) {
+        setMessage('Esta operación admite hasta 50 páginas por vez.')
+        return
+      }
+      const indices = parsePageRange(pageRange, source.getPageCount())
+      if (pdfTool === 'Rotar') {
+        const result = await PDFDocument.create()
+        const copied = await result.copyPages(source, source.getPageIndices())
+        copied.forEach((page, index) => {
+          if (indices.length === 0 || indices.includes(index)) {
+            page.setRotation(degrees(pdfRotation))
+          }
+          result.addPage(page)
+        })
+        await saveBlob(new Blob([await result.save()], { type: 'application/pdf' }), 'documento-rotado.pdf')
+        setMessage('Páginas rotadas.')
+      } else if (pdfTool === 'Dividir') {
+        if (!indices.length) {
+          setMessage('Indicá un rango de páginas, por ejemplo 1-5.')
+          return
+        }
+        const ranges = pageRange.split(',').map((range) => range.trim()).filter(Boolean)
+        const splitRanges = ranges.length ? ranges : [pageRange]
+        let rangeIndex = 0
+        for (const range of splitRanges) {
+          const rangeIndices = parsePageRange(range, source.getPageCount())
+          if (!rangeIndices.length) continue
+          const result = await PDFDocument.create()
+          const pages = await result.copyPages(source, rangeIndices)
+          pages.forEach((page) => result.addPage(page))
+          await saveBlob(new Blob([await result.save()], { type: 'application/pdf' }), `pdf-rango-${rangeIndex + 1}.pdf`)
+          rangeIndex += 1
+        }
+        setMessage(`PDF dividido en ${rangeIndex} archivo(s).`)
+      } else if (pdfTool === 'Extraer páginas' || pdfTool === 'Eliminar páginas') {
+        if (!indices.length) {
+          setMessage('Indicá un rango de páginas.')
+          return
+        }
+        const result = await PDFDocument.create()
+        const keep = pdfTool === 'Extraer páginas'
+          ? indices
+          : source.getPageIndices().filter((index) => !indices.includes(index))
+        const copied = await result.copyPages(source, keep)
+        copied.forEach((page) => result.addPage(page))
+        await saveBlob(new Blob([await result.save()], { type: 'application/pdf' }), 'documento-procesado.pdf')
+        setMessage(pdfTool === 'Extraer páginas' ? 'Páginas extraídas.' : 'Páginas eliminadas.')
+      } else {
+        const pdfjs = await import('pdfjs-dist')
+        const loaded = await pdfjs.getDocument({ data: await pdfFiles[0].arrayBuffer() }).promise
+        const compressed = await PDFDocument.create()
+        for (let pageNumber = 1; pageNumber <= Math.min(loaded.numPages, 50); pageNumber += 1) {
+          const pdfPage = await loaded.getPage(pageNumber)
+          const viewport = pdfPage.getViewport({ scale: 1 })
+          const canvas = document.createElement('canvas')
+          canvas.width = Math.round(viewport.width)
+          canvas.height = Math.round(viewport.height)
+          const context = canvas.getContext('2d')
+          if (!context) throw new Error('No se pudo preparar la compresión')
+          await pdfPage.render({ canvas, canvasContext: context, viewport }).promise
+          const blob = await new Promise<Blob>((resolve, reject) =>
+            canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo comprimir')), 'image/jpeg', 0.6),
+          )
+          const image = await compressed.embedJpg(await blob.arrayBuffer())
+          const page = compressed.addPage([canvas.width, canvas.height])
+          page.drawImage(image, { x: 0, y: 0, width: canvas.width, height: canvas.height })
+        }
+        await saveBlob(new Blob([await compressed.save()], { type: 'application/pdf' }), 'documento-comprimido.pdf')
+        setMessage('PDF comprimido con imágenes JPEG al 60%.')
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? `No pude procesar el PDF: ${error.message}` : 'No pude procesar el PDF.')
+    }
+  }
+
+  const filteredDocuments = documents.filter((document) => {
+    const query = normalizeSearch(search)
+    if (!query) return true
+    return normalizeSearch(`${document.name} ${document.folder} ${document.tags.join(' ')} ${document.ocrText}`).includes(query)
+  })
+
+  if (showIntro) {
+    return (
+      <main className="ada-intro">
+        <div className="ada-intro-card">
+          <h1 className="mb-6 text-5xl font-bold sm:text-6xl">Ada Scan</h1>
+          <p className="mb-2 text-xl">Tus documentos se procesan en tu equipo.</p>
+          <p className="mb-8 max-w-md text-slate-200">
+            Soy Ada. Escaneo y ordeno tus documentos de tu oficina. Sin cuenta y sin publicidad.
+          </p>
+          <button type="button" className="mb-4 min-h-14 w-full rounded-xl bg-white px-5 font-semibold text-[#1E2340]" onClick={startIntro}>
+            Empezar
+          </button>
+          <p className="text-sm text-slate-300">Lo que compartas o exportes sale de la app: revisalo antes.</p>
+        </div>
+      </main>
+    )
+  }
+
+  const navItems: Array<{ id: Section; label: string; icon: typeof Home }> = [
+    { id: 'inicio', label: 'Inicio', icon: Home },
+    { id: 'documentos', label: 'Documentos', icon: Files },
+    { id: 'herramientas', label: 'Herramientas', icon: Archive },
+    { id: 'ajustes', label: 'Ajustes', icon: Settings },
+  ]
+
+  return (
+    <div className="ada-app">
+      <div className="ada-shell">
+        {section === 'inicio' && (
+          <main className="px-4 py-6">
+            <header className="mb-6">
+              <p className="text-sm font-semibold text-[#5B3E96]">Ada Scan</p>
+              <h1 className="text-3xl font-bold">Inicio</h1>
+            </header>
+            <div className="ada-panel mb-4 p-4">
+              <label className="mb-3 block">
+                <span className="sr-only">Buscar documentos</span>
+                <input className="ada-input" placeholder="Buscá por nombre, etiqueta o texto" value={search} onChange={(event) => setSearch(event.target.value)} />
+              </label>
+              <button type="button" className="ada-primary mb-2 min-h-12 w-full" onClick={startCamera}>
+                <ScanLine className="mr-2 inline" size={18} /> Escanear documento
+              </button>
+              <button type="button" className="ada-secondary min-h-12 w-full" onClick={() => fileRef.current?.click()}>
+                <Upload className="mr-2 inline" size={18} /> Subir archivo
+              </button>
+              <input ref={fileRef} className="hidden" type="file" accept="image/*" multiple onChange={onFiles} />
+            </div>
+            <section>
+              <h2 className="mb-3 font-bold">Recientes</h2>
+              {filteredDocuments.length ? filteredDocuments.slice(0, 4).map((document) => (
+                <button key={document.id} type="button" className="ada-panel mb-2 flex w-full items-center gap-3 p-3 text-left" onClick={() => setSection('documentos')}>
+                  <div className="grid h-12 w-12 place-items-center rounded-lg bg-[#ECE7F6] text-[#5B3E96]"><Files size={20} /></div>
+                  <div>
+                    <strong>{document.name}</strong>
+                    <p className="text-sm text-slate-600">Documento · {new Date(document.updatedAt).toLocaleDateString('es')}</p>
+                  </div>
+                </button>
+              )) : (
+                <p className="ada-panel p-4 text-slate-600">Todavía no hay documentos. Escaneá uno o subí un archivo.</p>
+              )}
+            </section>
+          </main>
+        )}
+
+        {section === 'escanear' && (
+          <main className="px-4 py-6">
+            <h1 className="mb-4 text-2xl font-bold">Escanear documento</h1>
+            <div className="ada-panel overflow-hidden">
+              <video ref={videoRef} className="aspect-[4/3] w-full object-cover bg-[#1E2340]" muted playsInline aria-label="Vista previa de cámara" />
+              <div className="p-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera}>
+                    <Camera className="mr-2 inline" size={18} /> {stream ? 'Capturar' : 'Abrir cámara'}
+                  </button>
+                  <button type="button" className="ada-secondary min-h-11" onClick={() => fileRef.current?.click()}>
+                    <ImagePlus className="mr-2 inline" size={18} /> Desde galería
+                  </button>
+                </div>
+                {stream && <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={stopCamera}>Cerrar cámara</button>}
+                <input ref={fileRef} className="hidden" type="file" accept="image/*" multiple onChange={onFiles} />
+              </div>
+            </div>
+            <fieldset className="mt-4">
+              <legend className="mb-2 font-bold">Modo</legend>
+              <div className="flex gap-2 overflow-x-auto">
+                {['Documento', 'Pizarra', 'Identificación'].map((mode) => (
+                  <button key={mode} type="button" className={`ada-chip ${scanMode === mode ? 'active' : ''}`} onClick={() => setScanMode(mode)}>{mode}</button>
+                ))}
+              </div>
+            </fieldset>
+            <fieldset className="mt-4">
+              <legend className="mb-2 font-bold">Captura</legend>
+              <div className="flex gap-2">
+                {['Manual', 'Automática'].map((mode) => (
+                  <button key={mode} type="button" className={`ada-chip ${captureMode === mode ? 'active' : ''}`} onClick={() => setCaptureMode(mode)}>{mode}</button>
+                ))}
+              </div>
+            </fieldset>
+            {message && <p className="ada-status mt-4" role="status">{message}</p>}
+          </main>
+        )}
+
+        {section === 'editar' && (
+          <main className="px-4 py-6">
+            <div className="mb-4 flex items-center justify-between">
+              <h1 className="text-2xl font-bold">Editar página</h1>
+              <span className="text-sm text-slate-600">{pages.length ? `Página ${pages.findIndex((page) => page.id === pages[0].id) + 1} de ${pages.length}` : 'Sin páginas'}</span>
+            </div>
+            {pages[activePageIndex] ? (
+              <div className="ada-panel mb-4 p-3">
+              <div className="relative mx-auto max-h-[480px] w-full">
+                <img src={pages[activePageIndex].url} alt={`Vista previa de la página ${activePageIndex + 1}`} className="mx-auto max-h-[480px] rounded-lg object-contain" />
+                <canvas
+                  ref={setAnnotationCanvasRef}
+                  width={1200}
+                  height={1600}
+                  className="absolute inset-0 h-full w-full touch-none"
+                  onPointerDown={startAnnotation}
+                  onPointerUp={finishAnnotation}
+                  aria-label="Anotar página"
+                />
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {(['texto', 'flecha', 'rectangulo', 'circulo'] as const).map((mode) => (
+                  <button key={mode} type="button" className={`ada-chip ${annotationMode === mode ? 'active' : ''}`} onClick={() => setAnnotationMode(mode)}>{mode}</button>
+                ))}
+                <button type="button" className="ada-secondary min-h-10" onClick={applyAnnotations}>Aplicar anotaciones</button>
+              </div>
+              </div>
+            ) : (
+              <div
+                className="ada-panel mb-4 p-8 text-center"
+                onDragOver={(event) => { event.preventDefault(); setIsDragOver(true) }}
+                onDragLeave={() => setIsDragOver(false)}
+                onDrop={onDrop}
+              >
+                <FilePlus2 className="mx-auto mb-2 text-[#5B3E96]" />
+                {isDragOver ? 'Soltá las imágenes aquí.' : 'Subí imágenes o arrastralas desde el PC.'}
+              </div>
+            )}
+            <div className="ada-panel mb-4 p-4">
+              <h2 className="mb-3 font-bold">Filtro</h2>
+              <div className="flex flex-wrap gap-2">
+                {(['Auto', 'Blanco y negro', 'Grises', 'Color', 'Sin sombras'] as FilterName[]).map((name) => (
+                  <button key={name} type="button" className={`ada-chip ${filter === name ? 'active' : ''}`} onClick={() => setFilter(name)}>{name}</button>
+                ))}
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button type="button" className="ada-secondary min-h-11" onClick={applyFilter} disabled={!pages.length}>Aplicar</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(270)} disabled={!pages.length}>Girar CCW</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(90)} disabled={!pages.length}><RotateCw className="mr-2 inline" size={17} /> CW</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={() => rotateSelected(180)} disabled={!pages.length}>180°</button>
+              </div>
+            </div>
+            <div className="ada-panel mb-4 p-4">
+              <h2 className="mb-3 font-bold">Ajustar y recortar</h2>
+              <label className="block text-sm">Brillo <input className="w-full" type="range" min="-100" max="100" value={brightness} onChange={(event) => setBrightness(Number(event.target.value))} /></label>
+              <label className="block text-sm">Contraste <input className="w-full" type="range" min="-100" max="100" value={contrast} onChange={(event) => setContrast(Number(event.target.value))} /></label>
+              <label className="block text-sm">Saturación <input className="w-full" type="range" min="0" max="2" step="0.1" value={saturation} onChange={(event) => setSaturation(Number(event.target.value))} /></label>
+              <label className="block text-sm">Nitidez <input className="w-full" type="range" min="0" max="2" step="0.1" value={sharpness} onChange={(event) => setSharpness(Number(event.target.value))} /></label>
+              <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={applyAdjustments} disabled={!pages.length}>Aplicar ajustes</button>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <label>Izquierda <input className="ada-input" type="number" min="0" max="100" value={cropLeft} onChange={(event) => setCropLeft(Number(event.target.value))} /></label>
+                <label>Superior <input className="ada-input" type="number" min="0" max="100" value={cropTop} onChange={(event) => setCropTop(Number(event.target.value))} /></label>
+                <label>Derecha <input className="ada-input" type="number" min="0" max="100" value={cropRight} onChange={(event) => setCropRight(Number(event.target.value))} /></label>
+                <label>Inferior <input className="ada-input" type="number" min="0" max="100" value={cropBottom} onChange={(event) => setCropBottom(Number(event.target.value))} /></label>
+              </div>
+              <button type="button" className="ada-secondary mt-3 min-h-11 w-full" onClick={applyCrop} disabled={!pages.length}>Recortar</button>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <button type="button" className="ada-secondary min-h-11" onClick={detectDocumentBounds}>Detectar bordes</button>
+                <button type="button" className="ada-secondary min-h-11" onClick={usePageAsIs}>Usar como está</button>
+                {detectedCorners && (
+                  <button type="button" className="ada-primary col-span-2 min-h-11" onClick={applyPerspective}>Aplicar corrección de perspectiva</button>
+                )}
+              </div>
+            </div>
+            {pages.length > 1 && (
+              <div className="ada-panel mb-4 p-4">
+                <h2 className="mb-3 font-bold">Páginas</h2>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {pages.map((page, index) => (
+                    <article key={page.id} className={`rounded-xl border p-2 ${activePageIndex === index ? 'border-[#5B3E96] bg-[#ECE7F6]' : 'border-slate-200'}`} onClick={() => setActivePageIndex(index)}>
+                      <img src={page.url} alt={`Página ${index + 1}`} className="mb-2 aspect-[3/4] w-full rounded-md object-cover" />
+                      <div className="grid grid-cols-4 gap-1">
+                        <button type="button" aria-label="Mover a la izquierda" onClick={() => movePage(index, -1)} disabled={index === 0}><ArrowLeft size={16} /></button>
+                        <button type="button" aria-label="Mover a la derecha" onClick={() => movePage(index, 1)} disabled={index === pages.length - 1}><ArrowRight size={16} /></button>
+                        <button type="button" aria-label="Duplicar página" onClick={() => duplicatePage(page.id)}><Copy size={16} /></button>
+                        <button type="button" aria-label="Eliminar página" onClick={() => removePage(page.id)}><Trash2 size={16} /></button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" className="ada-secondary min-h-12" onClick={() => setSection('escanear')}><ImagePlus className="mr-2 inline" size={18} /> Agregar página</button>
+              <button type="button" className="ada-primary min-h-12" onClick={() => setSection('exportar')} disabled={!pages.length}>Continuar</button>
+            </div>
+          </main>
+        )}
+
+        {section === 'exportar' && (
+          <main className="px-4 py-6">
+            <h1 className="mb-4 text-2xl font-bold">Exportar documento</h1>
+            <div className="ada-panel p-4">
+              <label className="mb-4 block">
+                Nombre del archivo
+                <input className="ada-input mt-1" value={filename} onChange={(event) => setFilename(event.target.value)} />
+              </label>
+              <fieldset className="mb-4">
+                <legend className="mb-2 font-bold">Formato</legend>
+                <div className="grid grid-cols-2 gap-2">
+                  {['PDF', 'JPG', 'PNG', 'TXT', 'DOCX', 'XLSX'].map((name) => (
+                    <button key={name} type="button" className={`ada-chip ${format === name ? 'active' : ''}`} onClick={() => setFormat(name)}>{name}</button>
+                  ))}
+                </div>
+              </fieldset>
+              <label className="mb-4 block">
+                <Languages className="mr-2 inline" size={17} /> Idioma del texto
+                <select className="ada-input mt-1" value={language} onChange={(event) => setLanguage(event.target.value)}>
+                  <option value="spa">Español</option>
+                  <option value="eng">Inglés</option>
+                  <option value="por">Portugués</option>
+                </select>
+              </label>
+              <label className="mb-4 block">
+                Contraseña
+                <input className="ada-input mt-1" type="password" placeholder="Elegí una contraseña para este PDF" value={password} onChange={(event) => setPassword(event.target.value)} />
+              </label>
+              <label className="mb-4 flex items-center gap-2">
+                <input type="checkbox" checked={gpsConsent} onChange={(event) => setGpsConsent(event.target.checked)} />
+                Incluir ubicación GPS en metadatos
+              </label>
+              <button type="button" className="ada-secondary mb-2 min-h-11 w-full" onClick={runOcr} disabled={!pages.length}>Reconocer texto</button>
+              {ocrStatus && <p className="ada-status mb-3" role="status">{ocrStatus}</p>}
+              <button type="button" className="ada-primary mb-2 min-h-12 w-full" onClick={exportSelectedFormat} disabled={!pages.length}><Download className="mr-2 inline" size={18} /> Guardar</button>
+              <button type="button" className="ada-secondary mb-2 min-h-12 w-full" onClick={saveDocument} disabled={!pages.length}><Files className="mr-2 inline" size={18} /> Guardar en biblioteca</button>
+              <button type="button" className="ada-secondary min-h-12 w-full" onClick={shareExport} disabled={!pages.length}><Share2 className="mr-2 inline" size={18} /> Compartir</button>
+              <p className="mt-3 text-sm text-slate-600">Al compartir, el archivo sale de este equipo.</p>
+            </div>
+          </main>
+        )}
+
+        {section === 'documentos' && (
+          <main className="px-4 py-6">
+            <h1 className="mb-4 text-2xl font-bold">Documentos</h1>
+            <input className="ada-input mb-4" placeholder="Buscá por nombre, etiqueta o texto" value={search} onChange={(event) => setSearch(event.target.value)} />
+            {filteredDocuments.length ? filteredDocuments.map((document) => (
+              <article key={document.id} className="ada-panel mb-2 p-4">
+                <strong>{document.name}</strong>
+                <p className="text-sm text-slate-600">{document.folder} · {new Date(document.updatedAt).toLocaleString('es')}</p>
+                {document.thumbnail && (
+                  <img
+                    src={URL.createObjectURL(document.thumbnail)}
+                    alt={`Miniatura de ${document.name}`}
+                    className="my-3 h-32 w-full rounded-lg object-cover"
+                  />
+                )}
+                {document.tags.length > 0 && <p className="text-sm text-[#5B3E96]">{document.tags.join(' · ')}</p>}
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  <button type="button" className="ada-primary min-h-10" onClick={() => openDocument(document)}>Abrir</button>
+                  <button type="button" className="ada-secondary min-h-10" onClick={() => renameDocument(document)}>Renombrar</button>
+                  <button type="button" className="ada-danger min-h-10" onClick={() => deleteDocument(document)}>Eliminar</button>
+                </div>
+              </article>
+            )) : (
+              <p className="ada-panel p-4 text-slate-600">Todavía no hay documentos. Escaneá uno o subí un archivo.</p>
+            )}
+          </main>
+        )}
+
+        {section === 'herramientas' && (
+          <main className="px-4 py-6">
+            <h1 className="mb-4 text-2xl font-bold">Herramientas PDF</h1>
+            <div className="ada-panel mb-4 p-4">
+              <div className="grid gap-2 sm:grid-cols-2">
+                {['Unir', 'Dividir', 'Extraer páginas', 'Rotar', 'Comprimir', 'Eliminar páginas'].map((tool) => (
+                  <button key={tool} type="button" className={`ada-chip text-left ${pdfTool === tool ? 'active' : ''}`} onClick={() => setPdfTool(tool)}>
+                    <Archive className="mr-2 inline" size={17} /> {tool}
+                  </button>
+                ))}
+              </div>
+              <button type="button" className="ada-secondary mt-3 min-h-11 w-full" onClick={() => pdfToolRef.current?.click()}>
+                <FolderInput className="mr-2 inline" size={17} /> Seleccionar PDF
+              </button>
+              <input
+                ref={pdfToolRef}
+                className="hidden"
+                type="file"
+                accept=".pdf,application/pdf"
+                multiple={pdfTool === 'Unir'}
+                onChange={(event) => setPdfFiles(event.target.files ? Array.from(event.target.files) : [])}
+              />
+              {pdfTool !== 'Unir' && (
+                <label className="mt-3 block">
+                  Rango de páginas
+                  <input className="ada-input mt-1" placeholder="Ej.: 1-5, 8" value={pageRange} onChange={(event) => setPageRange(event.target.value)} />
+                </label>
+              )}
+              {pdfTool === 'Rotar' && (
+                <div className="mt-3 grid grid-cols-3 gap-2">
+                  {([90, 270, 180] as const).map((angle) => (
+                    <button key={angle} type="button" className={`ada-chip ${pdfRotation === angle ? 'active' : ''}`} onClick={() => setPdfRotation(angle)}>
+                      {angle === 270 ? 'CCW' : `${angle}°`}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {pdfFiles.length > 0 && <p className="mt-3 text-sm text-slate-600">{pdfFiles.map((file) => file.name).join(', ')}</p>}
+              <button type="button" className="ada-primary mt-3 min-h-12 w-full" onClick={applyPdfTool}>
+                Procesar PDF
+                </button>
+            </div>
+            {pdfTool === 'Unir' && <p className="ada-status">Podés unir hasta 50 páginas por vez.</p>}
+            {message && <p className="ada-status mt-4">{message}</p>}
+          </main>
+        )}
+
+        {section === 'ajustes' && (
+          <main className="px-4 py-6">
+            <h1 className="mb-4 text-2xl font-bold">Ajustes</h1>
+            <div className="ada-panel space-y-4 p-4">
+              <label className="block">
+                Idioma del OCR
+                <select className="ada-input mt-1" value={language} onChange={(event) => setLanguage(event.target.value)}>
+                  <option value="spa">Español</option>
+                  <option value="eng">Inglés</option>
+                  <option value="por">Portugués</option>
+                </select>
+              </label>
+              <button type="button" className="ada-secondary min-h-11 w-full" onClick={createBackup}><FolderInput className="mr-2 inline" size={17} /> Exportar respaldo</button>
+              <button type="button" className="ada-secondary min-h-11 w-full" onClick={() => backupRef.current?.click()}><Upload className="mr-2 inline" size={17} /> Restaurar respaldo</button>
+              <input ref={backupRef} className="hidden" type="file" accept=".json,application/json" onChange={restoreBackup} />
+              <input ref={documentRef} className="hidden" type="file" accept=".pdf,.docx,.xlsx,.xls" onChange={importDocument} />
+              <button type="button" className="ada-secondary min-h-11 w-full" onClick={() => documentRef.current?.click()}><FilePlus2 className="mr-2 inline" size={17} /> Importar documento</button>
+              {installPrompt && (
+                <button type="button" className="ada-primary min-h-11 w-full" onClick={async () => {
+                  await installPrompt.prompt()
+                  await installPrompt.userChoice
+                  setInstallPrompt(null)
+                }}>Instalar app</button>
+              )}
+            </div>
+          </main>
+        )}
+      </div>
+
+      <nav className="ada-nav grid grid-cols-4" aria-label="Navegación principal">
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)} aria-label={label}>
+            <Icon className="mx-auto mb-1" size={20} />
+            {label}
+          </button>
+        ))}
+      </nav>
+    </div>
+  )
+}
+
+export default App

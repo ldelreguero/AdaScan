@@ -1,0 +1,137 @@
+@import "tailwindcss";
+
+:root {
+  font-family: "IBM Plex Sans", system-ui, sans-serif;
+  color: #1E2340;
+  background: #F7F6F2;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+
+.ada-app {
+  min-height: 100dvh;
+  background: #F7F6F2;
+}
+
+.ada-shell {
+  width: min(1120px, 100%);
+  margin: 0 auto;
+  min-height: 100dvh;
+  padding-bottom: 84px;
+}
+
+.ada-panel {
+  border: 1px solid #e5e2d9;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(30, 35, 64, 0.06);
+}
+
+.ada-primary {
+  border: 0;
+  border-radius: 10px;
+  background: #5B3E96;
+  color: #fff;
+  font-weight: 600;
+}
+
+.ada-primary:hover { background: #4d347e; }
+.ada-primary:disabled { cursor: not-allowed; opacity: 0.48; }
+
+.ada-secondary {
+  border: 1px solid #9d9bb0;
+  border-radius: 10px;
+  background: #fff;
+  color: #1E2340;
+  font-weight: 600;
+}
+
+.ada-secondary:hover { background: #ECE7F6; }
+
+.ada-danger {
+  border: 1px solid #A3342B;
+  border-radius: 10px;
+  background: #fff;
+  color: #A3342B;
+  font-weight: 600;
+}
+
+.ada-nav {
+  position: fixed;
+  z-index: 30;
+  bottom: 0;
+  left: 50%;
+  width: min(1120px, 100%);
+  transform: translateX(-50%);
+  border-top: 1px solid #e5e2d9;
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(12px);
+}
+
+.ada-nav button {
+  min-height: 68px;
+  border: 0;
+  background: transparent;
+  color: #6e7186;
+  font-size: 13px;
+}
+
+.ada-nav button.active {
+  color: #5B3E96;
+  font-weight: 700;
+}
+
+.ada-input {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid #c9c5b9;
+  border-radius: 10px;
+  background: #fff;
+  color: #1E2340;
+  padding: 10px 12px;
+}
+
+.ada-input::placeholder { color: #777a8b; }
+.ada-input:focus { outline: 3px solid #ECE7F6; border-color: #5B3E96; }
+
+.ada-chip {
+  min-height: 40px;
+  border: 1px solid #c9c5b9;
+  border-radius: 9px;
+  background: #fff;
+  padding: 8px 10px;
+  color: #1E2340;
+}
+
+.ada-chip.active {
+  border-color: #5B3E96;
+  background: #5B3E96;
+  color: #fff;
+}
+
+.ada-intro {
+  min-height: 100dvh;
+  background: #1E2340;
+  color: #fff;
+  display: flex;
+  align-items: flex-end;
+  padding: 24px;
+}
+
+.ada-intro-card {
+  width: min(560px, 100%);
+  margin: 0 auto 28px;
+}
+
+.ada-status {
+  border-left: 4px solid #855500;
+  background: #fff8e8;
+  color: #5f470d;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
