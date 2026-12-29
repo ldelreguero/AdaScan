@@ -147,6 +147,9 @@ function App() {
           const { createWorker } = await import('tesseract.js')
           const worker = await createWorker(language, 1, {
             langPath: `${import.meta.env.BASE_URL}tessdata`,
+            workerPath: `${import.meta.env.BASE_URL}tesseract/worker.min.js`,
+            corePath: `${import.meta.env.BASE_URL}tesseract`,
+            workerBlobURL: false,
             gzip: false,
             errorHandler: (error: unknown) => {
               setOcrStatus(error instanceof Error ? `Error OCR: ${error.message}` : 'Error OCR')
@@ -528,6 +531,9 @@ function App() {
       try {
         worker = await createWorker(language, 1, {
           langPath: `${import.meta.env.BASE_URL}tessdata`,
+          workerPath: `${import.meta.env.BASE_URL}tesseract/worker.min.js`,
+          corePath: `${import.meta.env.BASE_URL}tesseract`,
+          workerBlobURL: false,
           gzip: false,
           errorHandler: (error: unknown) => {
             setOcrStatus(error instanceof Error ? `Error OCR: ${error.message}` : 'Error OCR')
@@ -542,6 +548,9 @@ function App() {
         setOcrStatus('Reintentando OCR...')
         worker = await createWorker(language, 1, {
           langPath: `${import.meta.env.BASE_URL}tessdata`,
+          workerPath: `${import.meta.env.BASE_URL}tesseract/worker.min.js`,
+          corePath: `${import.meta.env.BASE_URL}tesseract`,
+          workerBlobURL: false,
           gzip: false,
           logger: (progress: { status: string; progress: number }) => {
             if (progress.status === 'recognizing text') {
