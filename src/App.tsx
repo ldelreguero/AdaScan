@@ -24,6 +24,19 @@ interface PageItem {
 
 interface DetectedCorner { x: number; y: number }
 
+function downloadBlobDirectly(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.rel = 'noopener'
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000)
+}
+
 async function saveBlob(blob: Blob, filename: string) {
   if ('showSaveFilePicker' in window) {
     try {
@@ -54,8 +67,12 @@ async function saveBlob(blob: Blob, filename: string) {
   const link = document.createElement('a')
   link.href = url
   link.download = filename
+  link.rel = 'noopener'
+  link.style.display = 'none'
+  document.body.appendChild(link)
   link.click()
-  URL.revokeObjectURL(url)
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 30000)
 }
 
 async function rotateBlob(blob: Blob, degrees: 90 | 270 | 180): Promise<Blob> {
@@ -92,6 +109,7 @@ function App() {
   const [ocrStatus, setOcrStatus] = useState('')
   const [isDragOver, setIsDragOver] = useState(false)
   const [filename, setFilename] = useState(`documento-${new Date().toISOString().slice(0, 10)}.pdf`)
+  const [exportFormat, setExportFormat] = useState<'PDF' | 'DOCX'>('PDF')
   const [pdfSize, setPdfSize] = useState<'A4' | 'Oficio'>('A4')
   const [showIntro, setShowIntro] = useState(() => localStorage.getItem('ada-scan-intro') !== 'seen')
   const [pdfTool, setPdfTool] = useState('Unir')
@@ -187,7 +205,9 @@ function App() {
 
   useEffect(() => {
     if (!stream || section !== 'escanear') return
+    let inProgress = false
     const timer = window.setInterval(() => {
+      if (inProgress) return
       const video = videoRef.current
       if (!video || video.readyState < 2) return
       const canvas = document.createElement('canvas')
@@ -200,10 +220,12 @@ function App() {
       void new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('No se pudo analizar el encuadre')), 'image/jpeg', 0.75)
       }).then(async (blob) => {
+        inProgress = true
         const bitmap = await createImageBitmap(blob)
         const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
         worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null }>) => {
           worker.terminate()
+          inProgress = false
           if (!event.data.ok || !event.data.corners) {
             setLiveCorners(null)
             return
@@ -446,9 +468,22 @@ function App() {
     setMessage('Detectando bordes con OpenCV...')
     try {
       const bitmap = await createImageBitmap(page.blob)
+      const fallbackCorners: DetectedCorner[] = [
+        { x: bitmap.width * 0.08, y: bitmap.height * 0.08 },
+        { x: bitmap.width * 0.92, y: bitmap.height * 0.08 },
+        { x: bitmap.width * 0.92, y: bitmap.height * 0.92 },
+        { x: bitmap.width * 0.08, y: bitmap.height * 0.92 },
+      ]
+      setDetectedCorners(fallbackCorners)
+      await applyDetectedPerspective(fallbackCorners)
       const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
       const result = await new Promise<{ corners: DetectedCorner[] | null }>((resolve, reject) => {
+        const timeout = window.setTimeout(() => {
+          worker.terminate()
+          resolve({ corners: null })
+        }, 8000)
         worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null; error?: string }>) => {
+          window.clearTimeout(timeout)
           worker.terminate()
           if (event.data.ok) resolve({ corners: event.data.corners ?? null })
           else reject(new Error(event.data.error ?? 'No se pudieron detectar los bordes'))
@@ -456,16 +491,12 @@ function App() {
         worker.postMessage({ type: 'detect', bitmap }, [bitmap])
       })
       if (!result.corners) {
-        setCropLeft(5)
-        setCropTop(5)
-        setCropRight(95)
-        setCropBottom(95)
-        setDetectedCorners(null)
-        setMessage('No encontré bordes claros. Ajustá el recorte manual.')
+        setMessage('Se aplicó un recorte seguro; para mejor precisión puedes ajustar los márgenes.')
         return
       }
       setDetectedCorners(result.corners)
-      setMessage('Bordes detectados. Aplicá la perspectiva corregida.')
+      setMessage('Bordes detectados. Aplicando perspectiva.')
+      await applyDetectedPerspective(result.corners)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No pude detectar los bordes.')
     }
@@ -474,6 +505,12 @@ function App() {
   async function applyPerspective() {
     const page = pages[activePageIndex]
     if (!page || !detectedCorners) return
+    await applyDetectedPerspective(detectedCorners)
+  }
+
+  async function applyDetectedPerspective(corners: DetectedCorner[]) {
+    const page = pages[activePageIndex]
+    if (!page) return
     setMessage('Corrigiendo perspectiva.')
     try {
       const bitmap = await createImageBitmap(page.blob)
@@ -484,7 +521,7 @@ function App() {
           if (event.data.ok && event.data.blob) resolve(event.data.blob)
           else reject(new Error(event.data.error ?? 'No se pudo corregir la perspectiva'))
         }
-        worker.postMessage({ type: 'warp', bitmap, corners: detectedCorners }, [bitmap])
+        worker.postMessage({ type: 'warp', bitmap, corners }, [bitmap])
       })
       setPages((current) => current.map((item, index) =>
         index === activePageIndex ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
@@ -645,6 +682,35 @@ function App() {
     if (!blob) return
     await saveBlob(blob, filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
     setMessage('PDF generado.')
+  }
+
+  async function exportDocx() {
+    if (!pages.length) return
+    const { Document, Packer, Paragraph, TextRun, ImageRun } = await import('docx')
+    const children = []
+    for (let index = 0; index < pages.length; index += 1) {
+      const page = pages[index]
+      children.push(new Paragraph({
+        children: [new TextRun({ text: `Página ${index + 1}`, bold: true, size: 32 })],
+      }))
+      for (const line of page.ocrText.split('\n').filter(Boolean)) {
+        children.push(new Paragraph({
+          children: [new TextRun({ text: line, size: 24 })],
+        }))
+      }
+      const bytes = new Uint8Array(await page.blob.arrayBuffer())
+      children.push(new Paragraph({
+        children: [new ImageRun({
+          data: bytes,
+          type: page.blob.type === 'image/png' ? 'png' : 'jpg',
+          transformation: { width: 320, height: 440 },
+        })],
+      }))
+    }
+    const document = new Document({ sections: [{ children }] })
+    const blob = await Packer.toBlob(document)
+    downloadBlobDirectly(blob, `${filename.replace(/\.[^.]+$/, '') || 'documento'}.docx`)
+    setMessage('DOCX generado.')
   }
 
   async function shareExport() {
@@ -825,7 +891,8 @@ function App() {
   }
 
   async function exportSelectedFormat() {
-    await exportPdf()
+    if (exportFormat === 'DOCX') await exportDocx()
+    else await exportPdf()
   }
 
   async function applyPdfTool() {
@@ -1145,6 +1212,21 @@ function App() {
                 Nombre del archivo
                 <input className="ada-input mt-1" value={filename} onChange={(event) => setFilename(event.target.value)} />
               </label>
+              <fieldset className="mb-4">
+                <legend className="mb-2 font-bold">Formato</legend>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['PDF', 'DOCX'] as const).map((format) => (
+                    <button
+                      key={format}
+                      type="button"
+                      className={`ada-chip ${exportFormat === format ? 'active' : ''}`}
+                      onClick={() => setExportFormat(format)}
+                    >
+                      {format}
+                    </button>
+                  ))}
+                </div>
+              </fieldset>
               <fieldset className="mb-4">
                 <legend className="mb-2 font-bold">Tamaño de página</legend>
                 <div className="grid grid-cols-2 gap-2">
