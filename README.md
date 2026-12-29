@@ -25,6 +25,8 @@ npm audit
 
 El proyecto está configurado con rutas relativas para GitHub Pages. GitHub Actions construye y despliega `dist/` al pushear a `main`.
 
+Sitio publicado: https://ldelreguero.github.io/AdaScan/
+
 ## Privacidad
 
 - Las imágenes y documentos se procesan en el dispositivo.
