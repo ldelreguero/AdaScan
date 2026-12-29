@@ -40,10 +40,7 @@ El proyecto está configurado con rutas relativas para GitHub Pages. GitHub Acti
 - Navegación: Inicio, Documentos, Herramientas y Ajustes.
 
 ## Limitaciones
-
-- PDF/DOCX/XLSX e OCR de PDF están disponibles progresivamente según integración de librerías.
-- El OCR requiere que los modelos locales estén cacheados o descargados.
-- El PDF generado puede contener imagen por página; la capa OCR searchable se completa en una iteración posterior.
-- Compartir archivos depende de soporte de `navigator.share()` y `showSaveFilePicker()`.
-- La protección AES-256 usa `pdf-lib-encrypt` MIT y `crypto.subtle`; solo funciona en HTTPS o localhost seguro.
-- La detección de bordes usa una estimación segura y recorte manual; la homografía OpenCV exacta puede requerir otra iteración de calibración.
+- La protección AES-256 requiere HTTPS o localhost seguro.
+- La detección real depende de la claridad del borde y puede requerir recorte manual.
+- Safari iOS puede no admitir compartir archivos o `showSaveFilePicker`; se usa descarga como fallback.
+- DOCX/XLSX son exportaciones funcionales, pero no preservan el layout completo de documentos complejos.

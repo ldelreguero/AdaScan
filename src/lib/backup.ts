@@ -36,6 +36,9 @@ export async function exportBackup(): Promise<Blob> {
     paginas: await Promise.all(paginas.map(async (page) => ({
       ...page,
       blob: { type: page.blob.type, base64: await blobToBase64(page.blob) },
+      searchablePdf: page.searchablePdf
+        ? { type: page.searchablePdf.type, base64: await blobToBase64(page.searchablePdf) }
+        : undefined,
     }))),
     archivos: await Promise.all(archivos.map(async (file) => ({
       ...file,
@@ -51,7 +54,7 @@ export async function importBackup(file: Blob): Promise<void> {
   const payload = JSON.parse(await file.text()) as {
     version: number
     documentos?: Array<ScanDocument & { thumbnail?: { type: string; base64: string } }>
-    paginas?: Array<{ id?: number; documentId: number; position: number; blob: { type: string; base64: string }; ocrText: string; ocrStatus: 'pending' | 'done' | 'modified' }>
+    paginas?: Array<{ id?: number; documentId: number; position: number; blob: { type: string; base64: string }; searchablePdf?: { type: string; base64: string }; ocrText: string; ocrStatus: 'pending' | 'done' | 'modified' }>
     archivos?: Array<{ id?: number; documentId: number; name: string; type: string; blob: { type: string; base64: string } }>
     config?: Array<{ key: string; value: unknown }>
   }
@@ -78,6 +81,9 @@ export async function importBackup(file: Blob): Promise<void> {
       const paginas = await Promise.all(payload.paginas.map(async (page) => ({
         ...page,
         blob: await base64ToBlob(page.blob.base64, page.blob.type),
+        searchablePdf: page.searchablePdf
+          ? await base64ToBlob(page.searchablePdf.base64, page.searchablePdf.type)
+          : undefined,
       })))
       await db.paginas.bulkAdd(paginas)
     }

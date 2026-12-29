@@ -18,6 +18,7 @@ export interface ScanPage {
   blob: Blob
   ocrText: string
   ocrStatus: 'pending' | 'done' | 'modified'
+  searchablePdf?: Blob
 }
 
 export interface ScanFile {

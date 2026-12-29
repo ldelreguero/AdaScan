@@ -28,8 +28,21 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,wasm,traineddata}'],
+        globPatterns: ['**/*.{js,css,html,svg,wasm,traineddata,ttf,pfb,icc}'],
         maximumFileSizeToCacheInBytes: 30 * 1024 * 1024,
+        navigateFallback: './index.html',
+        runtimeCaching: [
+          {
+            urlPattern: ({ url }) => url.pathname.includes('/tessdata/'),
+            handler: 'CacheFirst',
+            options: { cacheName: 'ada-scan-ocr-models' },
+          },
+          {
+            urlPattern: ({ url }) => /\.(wasm|traineddata|ttf|pfb|icc)$/i.test(url.pathname),
+            handler: 'CacheFirst',
+            options: { cacheName: 'ada-scan-assets' },
+          },
+        ],
       },
     }),
   ],

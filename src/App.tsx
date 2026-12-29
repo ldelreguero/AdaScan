@@ -8,6 +8,7 @@ import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
 import { exportBackup, importBackup } from './lib/backup'
 import { parsePageRange } from './lib/pdfRange'
+import { validateDocumentFile, validateImageFiles } from './lib/fileValidation'
 
 type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas' | 'ajustes'
 type FilterName = 'Auto' | 'Blanco y negro' | 'Grises' | 'Color' | 'Sin sombras'
@@ -117,6 +118,7 @@ function App() {
   const [annotationCanvasRef, setAnnotationCanvasRef] = useState<HTMLCanvasElement | null>(null)
   const [annotationMode, setAnnotationMode] = useState<'texto' | 'flecha' | 'rectangulo' | 'circulo'>('texto')
   const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
+  const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null)
   const [gpsConsent, setGpsConsent] = useState(false)
 
@@ -146,9 +148,15 @@ function App() {
           })
           for (const page of pending) {
             const url = URL.createObjectURL(page.blob)
-            const result = await worker.recognize(url)
+            const result = await worker.recognize(url, {}, { pdf: true })
             URL.revokeObjectURL(url)
-            await db.paginas.update(page.id!, { ocrText: result.data.text, ocrStatus: 'done' })
+            await db.paginas.update(page.id!, {
+              ocrText: result.data.text,
+              ocrStatus: 'done',
+              searchablePdf: result.data.pdf
+                ? new Blob([new Uint8Array(result.data.pdf).slice().buffer], { type: 'application/pdf' })
+                : undefined,
+            })
           }
           await worker.terminate()
           setOcrStatus('OCR diferido completado.')
@@ -167,6 +175,40 @@ function App() {
     }, 2500)
     return () => window.clearTimeout(timer)
   }, [stream, captureMode])
+
+  useEffect(() => {
+    if (!stream || section !== 'escanear') return
+    const timer = window.setInterval(() => {
+      const video = videoRef.current
+      if (!video || video.readyState < 2) return
+      const canvas = document.createElement('canvas')
+      const scale = Math.min(1, 900 / Math.max(video.videoWidth, video.videoHeight))
+      canvas.width = Math.round(video.videoWidth * scale)
+      canvas.height = Math.round(video.videoHeight * scale)
+      const context = canvas.getContext('2d')
+      if (!context) return
+      context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      void new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('No se pudo analizar el encuadre')), 'image/jpeg', 0.75)
+      }).then(async (blob) => {
+        const bitmap = await createImageBitmap(blob)
+        const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
+        worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null }>) => {
+          worker.terminate()
+          if (!event.data.ok || !event.data.corners) {
+            setLiveCorners(null)
+            return
+          }
+          setLiveCorners(event.data.corners.map((corner) => ({
+            x: corner.x / canvas.width,
+            y: corner.y / canvas.height,
+          })))
+        }
+        worker.postMessage({ type: 'detect', bitmap }, [bitmap])
+      })
+    }, 1800)
+    return () => window.clearInterval(timer)
+  }, [stream, section])
 
   function startIntro() {
     localStorage.setItem('ada-scan-intro', 'seen')
@@ -229,13 +271,27 @@ function App() {
   }
 
   function onFiles(event: ChangeEvent<HTMLInputElement>) {
-    if (event.target.files) addBlobs(Array.from(event.target.files))
+    if (!event.target.files) return
+    const files = Array.from(event.target.files)
+    const validationError = validateImageFiles(files)
+    if (validationError) {
+      setMessage(validationError)
+      event.target.value = ''
+      return
+    }
+    addBlobs(files)
   }
 
   function onDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault()
     setIsDragOver(false)
-    addBlobs(Array.from(event.dataTransfer.files))
+    const files = Array.from(event.dataTransfer.files)
+    const validationError = validateImageFiles(files)
+    if (validationError) {
+      setMessage(validationError)
+      return
+    }
+    addBlobs(files)
   }
 
   function removePage(id: string) {
@@ -647,7 +703,11 @@ function App() {
       }
       const bytes = new Uint8Array(await page.blob.arrayBuffer())
       children.push(new Paragraph({
-        children: [new ImageRun({ data: bytes, type: 'jpg', transformation: { width: 320, height: 440 } })],
+        children: [new ImageRun({
+          data: bytes,
+          type: page.blob.type === 'image/png' ? 'png' : 'jpg',
+          transformation: { width: 320, height: 440 },
+        })],
       }))
     }
     const document = new Document({ sections: [{ children }] })
@@ -703,6 +763,9 @@ function App() {
       blob: page.blob,
       ocrText: page.ocrText,
       ocrStatus: page.ocrText ? 'done' : 'pending',
+      searchablePdf: page.searchablePdf
+        ? new Blob([page.searchablePdf.slice().buffer], { type: 'application/pdf' })
+        : undefined,
     })))
     setDocuments(await db.documentos.toArray())
     setMessage('Documento guardado en la biblioteca local.')
@@ -711,10 +774,17 @@ function App() {
   async function importDocument(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (!file) return
+    const validationError = validateDocumentFile(file)
+    if (validationError) {
+      setMessage(validationError)
+      event.target.value = ''
+      return
+    }
     const extension = file.name.split('.').pop()?.toLowerCase()
     setMessage(`Importando ${file.name}.`)
     try {
       let extractedText = ''
+      const ocrPages: Array<{ blob: Blob; text: string; searchablePdf: Blob }> = []
       if (extension === 'pdf') {
         const pdfjs = await import('pdfjs-dist')
         const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise
@@ -740,8 +810,18 @@ function App() {
             const context = canvas.getContext('2d')
             if (!context) throw new Error('No se pudo preparar el renderizado')
             await page.render({ canvas, canvasContext: context, viewport }).promise
-            const result = await worker.recognize(canvas)
+            const result = await worker.recognize(canvas, {}, { pdf: true })
             extractedText += `Página ${pageNumber}\n${result.data.text}\n\n`
+            const pageBlob = await new Promise<Blob>((resolve, reject) =>
+              canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo guardar la página')), 'image/jpeg', 0.92),
+            )
+            ocrPages.push({
+              blob: pageBlob,
+              text: result.data.text,
+              searchablePdf: result.data.pdf
+                ? new Blob([new Uint8Array(result.data.pdf).slice().buffer], { type: 'application/pdf' })
+                : new Blob(),
+            })
           }
           await worker.terminate()
         } else if (extractedText.trim().length < 50) {
@@ -772,6 +852,16 @@ function App() {
         type: file.type || `application/${extension}`,
         blob: file,
       })
+      if (ocrPages.length) {
+        await db.paginas.bulkAdd(ocrPages.map((page, position) => ({
+          documentId,
+          position,
+          blob: page.blob,
+          ocrText: page.text,
+          ocrStatus: 'done',
+          searchablePdf: page.searchablePdf.size ? page.searchablePdf : undefined,
+        })))
+      }
       setDocuments(await db.documentos.toArray())
       setSection('documentos')
     } catch (error) {
@@ -814,13 +904,16 @@ function App() {
 
   async function openDocument(document: ScanDocument) {
     const storedPages = await db.paginas.where('documentId').equals(document.id!).sortBy('position')
-    const loadedPages = storedPages.map((page) => ({
+    const loadedPages = await Promise.all(storedPages.map(async (page) => ({
       id: crypto.randomUUID(),
       name: `Página ${page.position + 1}`,
       blob: page.blob,
       url: URL.createObjectURL(page.blob),
       ocrText: page.ocrText,
-    }))
+      searchablePdf: page.searchablePdf
+        ? new Uint8Array(await page.searchablePdf.arrayBuffer())
+        : undefined,
+    })))
     setPages(loadedPages)
     setActivePageIndex(0)
     setFilename(document.name)
@@ -1020,7 +1113,19 @@ function App() {
           <main className="px-4 py-6">
             <h1 className="mb-4 text-2xl font-bold">Escanear documento</h1>
             <div className="ada-panel overflow-hidden">
-              <video ref={videoRef} className="aspect-[4/3] w-full object-cover bg-[#1E2340]" muted playsInline aria-label="Vista previa de cámara" />
+              <div className="relative">
+                <video ref={videoRef} className="aspect-[4/3] w-full object-cover bg-[#1E2340]" muted playsInline aria-label="Vista previa de cámara" />
+                {liveCorners && liveCorners.length === 4 && (
+                  <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" aria-hidden="true">
+                    <polygon
+                      points={liveCorners.map((corner) => `${corner.x * 100},${corner.y * 100}`).join(' ')}
+                      fill="rgba(236,231,246,0.12)"
+                      stroke="#ECE7F6"
+                      strokeWidth="1.2"
+                    />
+                  </svg>
+                )}
+              </div>
               <div className="p-3">
                 <div className="grid grid-cols-2 gap-2">
                   <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera}>
