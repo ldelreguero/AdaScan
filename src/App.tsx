@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import {
   Archive, Camera, FilePlus2, Files, FolderInput, Home, ImagePlus,
-  Languages, ScanLine, Share2, Trash2,
+  Languages, Moon, ScanLine, Share2, Sun, Trash2,
   Upload, Download, RotateCw, RotateCcw, Copy, ArrowLeft, ArrowRight,
 } from 'lucide-react'
 import { db, type ScanDocument } from './db'
@@ -122,11 +122,21 @@ function App() {
   const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
   const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null)
   const [gpsConsent, setGpsConsent] = useState(false)
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('ada-scan-theme')
+    if (saved === 'light' || saved === 'dark') return saved
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  })
 
   useEffect(() => {
     void db.documentos.toArray().then(setDocuments)
     return () => stream?.getTracks().forEach((track) => track.stop())
   }, [])
+
+  useEffect(() => {
+    localStorage.setItem('ada-scan-theme', theme)
+    document.documentElement.style.colorScheme = theme
+  }, [theme])
 
   useEffect(() => {
     const handler = (event: Event) => {
@@ -1071,13 +1081,26 @@ function App() {
   ]
 
   return (
-    <div className="ada-app">
+    <div className={`ada-app ${theme}`}>
       <div className="ada-shell">
         {section === 'inicio' && (
           <main className="px-4 py-6">
             <header className="mb-6">
-              <p className="text-sm font-semibold text-[#5B3E96]">Ada Scan</p>
-              <h1 className="text-3xl font-bold">Inicio</h1>
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-sm font-semibold text-[#5B3E96]">Ada Scan</p>
+                  <h1 className="text-3xl font-bold">Inicio</h1>
+                </div>
+                <button
+                  type="button"
+                  className="ada-theme-button"
+                  onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}
+                  aria-label={theme === 'dark' ? 'Activar modo claro' : 'Activar modo oscuro'}
+                  title={theme === 'dark' ? 'Modo claro' : 'Modo oscuro'}
+                >
+                  {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
+                </button>
+              </div>
             </header>
             <div className="ada-panel mb-4 p-4">
               <label className="mb-3 block">
@@ -1094,7 +1117,7 @@ function App() {
             </div>
             <section>
               <h2 className="mb-3 font-bold">Recientes</h2>
-              {filteredDocuments.length ? filteredDocuments.slice(0, 4).map((document) => (
+              {filteredDocuments.length ? filteredDocuments.slice(0, 2).map((document) => (
                 <button key={document.id} type="button" className="ada-panel mb-2 flex w-full items-center gap-3 p-3 text-left" onClick={() => setSection('documentos')}>
                   <div className="grid h-12 w-12 place-items-center rounded-lg bg-[#ECE7F6] text-[#5B3E96]"><Files size={20} /></div>
                   <div>
@@ -1394,6 +1417,34 @@ function App() {
         )}
 
       </div>
+
+      <footer className="ada-footer" aria-label="Créditos">
+        <span>Lucas del Reguero Martinez</span>
+        <a
+          href="https://www.linkedin.com/in/lucas-del-reguero-martinez"
+          target="_blank"
+          rel="noreferrer"
+        >
+          LinkedIn
+        </a>
+        <a
+          href="https://github.com/ldelreguero/AdaScan"
+          target="_blank"
+          rel="noreferrer"
+        >
+          GitHub
+        </a>
+      </footer>
+
+      <button
+        type="button"
+        className="ada-floating-theme"
+        onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}
+        aria-label={theme === 'dark' ? 'Activar modo claro' : 'Activar modo oscuro'}
+        title={theme === 'dark' ? 'Modo claro' : 'Modo oscuro'}
+      >
+        {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
+      </button>
 
       <nav className="ada-nav grid grid-cols-3" aria-label="Navegación principal">
         {navItems.map(({ id, label, icon: Icon }) => (
