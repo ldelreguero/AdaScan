@@ -6,7 +6,6 @@ import {
 } from 'lucide-react'
 import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
-import { exportBackup, importBackup } from './lib/backup'
 import { parsePageRange } from './lib/pdfRange'
 import { validateDocumentFile, validateImageFiles } from './lib/fileValidation'
 
@@ -24,11 +23,6 @@ interface PageItem {
 }
 
 interface DetectedCorner { x: number; y: number }
-
-interface InstallPromptEvent extends Event {
-  prompt: () => Promise<void>
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
-}
 
 async function saveBlob(blob: Blob, filename: string) {
   if ('showSaveFilePicker' in window) {
@@ -84,7 +78,6 @@ function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const documentRef = useRef<HTMLInputElement>(null)
-  const backupRef = useRef<HTMLInputElement>(null)
   const pdfToolRef = useRef<HTMLInputElement>(null)
   const annotationStartRef = useRef<{ x: number; y: number } | null>(null)
   const [section, setSection] = useState<Section>('inicio')
@@ -120,7 +113,6 @@ function App() {
   const [annotationMode, setAnnotationMode] = useState<'texto' | 'flecha' | 'rectangulo' | 'circulo'>('texto')
   const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
   const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
-  const [installPrompt, setInstallPrompt] = useState<InstallPromptEvent | null>(null)
   const [gpsConsent, setGpsConsent] = useState(false)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('ada-scan-theme')
@@ -137,15 +129,6 @@ function App() {
     localStorage.setItem('ada-scan-theme', theme)
     document.documentElement.style.colorScheme = theme
   }, [theme])
-
-  useEffect(() => {
-    const handler = (event: Event) => {
-      event.preventDefault()
-      setInstallPrompt(event as InstallPromptEvent)
-    }
-    window.addEventListener('beforeinstallprompt', handler)
-    return () => window.removeEventListener('beforeinstallprompt', handler)
-  }, [])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -901,22 +884,6 @@ function App() {
     }
   }
 
-  async function createBackup() {
-    await saveBlob(await exportBackup(), `ada-scan-backup-${new Date().toISOString().slice(0, 10)}.json`)
-  }
-
-  async function restoreBackup(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0]
-    if (!file || !window.confirm('Restaurar reemplaza los documentos actuales.')) return
-    try {
-      await importBackup(file)
-      setDocuments(await db.documentos.toArray())
-      setMessage('Backup restaurado.')
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'No pude restaurar el respaldo.')
-    }
-  }
-
   async function renameDocument(document: ScanDocument) {
     const name = window.prompt('Nuevo nombre', document.name)
     if (!name?.trim()) return
@@ -1329,18 +1296,8 @@ function App() {
             <input className="ada-input mb-4" placeholder="Buscá por nombre, etiqueta o texto" value={search} onChange={(event) => setSearch(event.target.value)} />
             <div className="grid grid-cols-2 gap-2 mb-4">
               <button type="button" className="ada-secondary min-h-11" onClick={() => documentRef.current?.click()}><FilePlus2 className="mr-2 inline" size={17} /> Importar documento</button>
-              <button type="button" className="ada-secondary min-h-11" onClick={createBackup}><FolderInput className="mr-2 inline" size={17} /> Exportar respaldo</button>
-              <button type="button" className="ada-secondary min-h-11" onClick={() => backupRef.current?.click()}><Upload className="mr-2 inline" size={17} /> Restaurar respaldo</button>
-              {installPrompt && (
-                <button type="button" className="ada-primary min-h-11" onClick={async () => {
-                  await installPrompt.prompt()
-                  await installPrompt.userChoice
-                  setInstallPrompt(null)
-                }}>Instalar app</button>
-              )}
             </div>
             <input ref={documentRef} className="hidden" type="file" accept=".pdf,.docx,.xlsx,.xls" onChange={importDocument} />
-            <input ref={backupRef} className="hidden" type="file" accept=".json,application/json" onChange={restoreBackup} />
             {filteredDocuments.length ? filteredDocuments.map((document) => (
               <article key={document.id} className="ada-panel mb-2 p-4">
                 <strong>{document.name}</strong>
@@ -1418,6 +1375,15 @@ function App() {
 
       </div>
 
+      <nav className="ada-nav grid grid-cols-3" aria-label="Navegación principal">
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)} aria-label={label}>
+            <Icon className="mx-auto mb-1" size={20} />
+            {label}
+          </button>
+        ))}
+      </nav>
+
       <footer className="ada-footer" aria-label="Créditos">
         <span>Lucas del Reguero Martinez</span>
         <a
@@ -1435,25 +1401,6 @@ function App() {
           GitHub
         </a>
       </footer>
-
-      <button
-        type="button"
-        className="ada-floating-theme"
-        onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}
-        aria-label={theme === 'dark' ? 'Activar modo claro' : 'Activar modo oscuro'}
-        title={theme === 'dark' ? 'Modo claro' : 'Modo oscuro'}
-      >
-        {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
-      </button>
-
-      <nav className="ada-nav grid grid-cols-3" aria-label="Navegación principal">
-        {navItems.map(({ id, label, icon: Icon }) => (
-          <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)} aria-label={label}>
-            <Icon className="mx-auto mb-1" size={20} />
-            {label}
-          </button>
-        ))}
-      </nav>
     </div>
   )
 }
