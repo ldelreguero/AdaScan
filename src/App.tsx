@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
 import {
   Archive, Camera, FilePlus2, Files, FolderInput, Home, ImagePlus,
   Languages, Moon, ScanLine, Share2, Sun, Trash2,
@@ -79,7 +79,6 @@ function App() {
   const fileRef = useRef<HTMLInputElement>(null)
   const documentRef = useRef<HTMLInputElement>(null)
   const pdfToolRef = useRef<HTMLInputElement>(null)
-  const annotationStartRef = useRef<{ x: number; y: number } | null>(null)
   const [section, setSection] = useState<Section>('inicio')
   const [stream, setStream] = useState<MediaStream | null>(null)
   const [pages, setPages] = useState<PageItem[]>([])
@@ -108,8 +107,6 @@ function App() {
   const [cropTop, setCropTop] = useState(0)
   const [cropRight, setCropRight] = useState(100)
   const [cropBottom, setCropBottom] = useState(100)
-  const [annotationCanvasRef, setAnnotationCanvasRef] = useState<HTMLCanvasElement | null>(null)
-  const [annotationMode, setAnnotationMode] = useState<'texto' | 'flecha' | 'rectangulo' | 'circulo'>('texto')
   const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
   const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -478,87 +475,6 @@ function App() {
     setCropRight(100)
     setCropBottom(100)
     setMessage('Se usará la página como está.')
-  }
-
-  function getCanvasPoint(event: ReactPointerEvent<HTMLCanvasElement>) {
-    const rect = event.currentTarget.getBoundingClientRect()
-    return {
-      x: (event.clientX - rect.left) * event.currentTarget.width / rect.width,
-      y: (event.clientY - rect.top) * event.currentTarget.height / rect.height,
-    }
-  }
-
-  function startAnnotation(event: ReactPointerEvent<HTMLCanvasElement>) {
-    const point = getCanvasPoint(event)
-    event.currentTarget.setPointerCapture(event.pointerId)
-    if (annotationMode === 'texto') {
-      const text = window.prompt('Texto de la anotación')
-      if (!text) return
-      const context = event.currentTarget.getContext('2d')
-      if (!context) return
-      context.fillStyle = '#A3342B'
-      context.font = '28px "IBM Plex Sans", sans-serif'
-      context.fillText(text, point.x, point.y)
-      return
-    }
-    annotationStartRef.current = point
-  }
-
-  function finishAnnotation(event: ReactPointerEvent<HTMLCanvasElement>) {
-    const start = annotationStartRef.current
-    if (!start) return
-    const end = getCanvasPoint(event)
-    const context = event.currentTarget.getContext('2d')
-    if (!context) return
-    context.strokeStyle = '#A3342B'
-    context.lineWidth = 4
-    context.beginPath()
-    if (annotationMode === 'rectangulo') {
-      context.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y)
-    } else if (annotationMode === 'circulo') {
-      const radiusX = Math.abs(end.x - start.x) / 2
-      const radiusY = Math.abs(end.y - start.y) / 2
-      context.ellipse((start.x + end.x) / 2, (start.y + end.y) / 2, radiusX, radiusY, 0, 0, Math.PI * 2)
-      context.stroke()
-    } else if (annotationMode === 'flecha') {
-      context.moveTo(start.x, start.y)
-      context.lineTo(end.x, end.y)
-      const angle = Math.atan2(end.y - start.y, end.x - start.x)
-      context.lineTo(end.x - 18 * Math.cos(angle - Math.PI / 6), end.y - 18 * Math.sin(angle - Math.PI / 6))
-      context.moveTo(end.x, end.y)
-      context.lineTo(end.x - 18 * Math.cos(angle + Math.PI / 6), end.y - 18 * Math.sin(angle + Math.PI / 6))
-      context.stroke()
-    }
-    annotationStartRef.current = null
-  }
-
-  async function applyAnnotations() {
-    if (!annotationCanvasRef || !pages[activePageIndex]) return
-    const page = pages[activePageIndex]
-    const bitmap = await createImageBitmap(page.blob)
-    const canvas = document.createElement('canvas')
-    canvas.width = bitmap.width
-    canvas.height = bitmap.height
-    const context = canvas.getContext('2d')
-    if (!context) return
-    context.drawImage(bitmap, 0, 0)
-    const overlay = document.createElement('canvas')
-    overlay.width = bitmap.width
-    overlay.height = bitmap.height
-    const overlayContext = overlay.getContext('2d')
-    if (!overlayContext) return
-    overlayContext.drawImage(annotationCanvasRef, 0, 0, bitmap.width, bitmap.height)
-    context.drawImage(overlay, 0, 0)
-    bitmap.close()
-    const blob = await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudieron aplicar las anotaciones')), 'image/jpeg', 0.92),
-    )
-    setPages((current) => current.map((item, index) =>
-      index === activePageIndex ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
-    ))
-    const clear = annotationCanvasRef.getContext('2d')
-    clear?.clearRect(0, 0, annotationCanvasRef.width, annotationCanvasRef.height)
-    setMessage('Anotaciones aplicadas.')
   }
 
   async function rotateSelected(degrees: 90 | 270 | 180) {
@@ -1082,24 +998,7 @@ function App() {
             </div>
             {pages[activePageIndex] ? (
               <div className="ada-panel mb-4 p-3">
-              <div className="relative mx-auto max-h-[480px] w-full">
                 <img src={pages[activePageIndex].url} alt={`Vista previa de la página ${activePageIndex + 1}`} className="mx-auto max-h-[480px] rounded-lg object-contain" />
-                <canvas
-                  ref={setAnnotationCanvasRef}
-                  width={1200}
-                  height={1600}
-                  className="absolute inset-0 h-full w-full touch-none"
-                  onPointerDown={startAnnotation}
-                  onPointerUp={finishAnnotation}
-                  aria-label="Anotar página"
-                />
-              </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {(['texto', 'flecha', 'rectangulo', 'circulo'] as const).map((mode) => (
-                  <button key={mode} type="button" className={`ada-chip ${annotationMode === mode ? 'active' : ''}`} onClick={() => setAnnotationMode(mode)}>{mode}</button>
-                ))}
-                <button type="button" className="ada-secondary min-h-10" onClick={applyAnnotations}>Aplicar anotaciones</button>
-              </div>
               </div>
             ) : (
               <div
