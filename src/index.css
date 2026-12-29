@@ -241,6 +241,22 @@ button { cursor: pointer; }
   color: #fff;
 }
 
+.ada-app.dark article button {
+  color: var(--ada-ink);
+  background: #292c43;
+  border: 1px solid #4a4e66;
+  border-radius: 6px;
+  min-height: 32px;
+  min-width: 32px;
+}
+
+.ada-app.dark article button:disabled {
+  color: #777b8c;
+  background: #202238;
+  border-color: #343850;
+  opacity: 0.72;
+}
+
 .ada-app.dark .text-slate-600,
 .ada-app.dark .text-slate-500,
 .ada-app.dark .text-slate-300 {
