@@ -963,10 +963,13 @@ function App() {
 
         {section === 'escanear' && (
           <main className="px-4 py-6">
-            <h1 className="mb-4 text-2xl font-bold">Escanear documento</h1>
+            <div className="mb-4 flex items-center gap-3">
+              <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('inicio')}>Atrás</button>
+              <h1 className="text-2xl font-bold">Escanear documento</h1>
+            </div>
             <div className="ada-panel overflow-hidden">
               <div className="relative">
-                <video ref={videoRef} className="aspect-[4/3] w-full object-cover bg-[#1E2340]" muted playsInline aria-label="Vista previa de cámara" />
+                <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
                 {liveCorners && liveCorners.length === 4 && (
                   <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" aria-hidden="true">
                     <polygon
@@ -1014,6 +1017,7 @@ function App() {
         {section === 'editar' && (
           <main className="px-4 py-6">
             <div className="mb-4 flex items-center justify-between">
+              <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('escanear')}>Atrás</button>
               <h1 className="text-2xl font-bold">Editar página</h1>
               <span className="text-sm text-slate-600">{pages.length ? `Página ${pages.findIndex((page) => page.id === pages[0].id) + 1} de ${pages.length}` : 'Sin páginas'}</span>
             </div>
@@ -1095,7 +1099,10 @@ function App() {
 
         {section === 'exportar' && (
           <main className="px-4 py-6">
-            <h1 className="mb-4 text-2xl font-bold">Exportar documento</h1>
+            <div className="mb-4 flex items-center gap-3">
+              <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('editar')}>Atrás</button>
+              <h1 className="text-2xl font-bold">Exportar documento</h1>
+            </div>
             <div className="ada-panel p-4">
               <label className="mb-4 block">
                 Nombre del archivo

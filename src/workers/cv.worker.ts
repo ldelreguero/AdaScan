@@ -37,7 +37,7 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
     cvApi.findContours(edges, contours, hierarchy, cvApi.RETR_LIST, cvApi.CHAIN_APPROX_SIMPLE)
 
     let corners: CvPoint[] | null = null
-    let largestArea = bitmap.width * bitmap.height * 0.15
+    let largestArea = bitmap.width * bitmap.height * 0.2
     for (let index = 0; index < contours.size(); index += 1) {
       const contour = contours.get(index)
       const perimeter = cvApi.arcLength(contour, true)
@@ -62,10 +62,12 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
     } else {
       if (!corners && event.data.corners) corners = event.data.corners
       if (!corners) throw new Error('No se detectaron cuatro bordes')
-      const sorted = [...corners].sort((a, b) => a.y - b.y)
-      const top = sorted.slice(0, 2).sort((a, b) => a.x - b.x)
-      const bottom = sorted.slice(2).sort((a, b) => a.x - b.x)
-      const tl = top[0], tr = top[1], br = bottom[1], bl = bottom[0]
+      const ordered = [...corners].sort((a, b) => (a.x + a.y) - (b.x + b.y))
+      const tl = ordered[0]
+      const br = ordered[3]
+      const remaining = [ordered[1], ordered[2]].sort((a, b) => a.y - b.y)
+      const tr = remaining[0].x < remaining[1].x ? remaining[0] : remaining[1]
+      const bl = remaining[0].x < remaining[1].x ? remaining[1] : remaining[0]
       const width = Math.round(Math.max(
         Math.hypot(br.x - bl.x, br.y - bl.y),
         Math.hypot(tr.x - tl.x, tr.y - tl.y),
