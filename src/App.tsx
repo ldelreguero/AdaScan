@@ -93,7 +93,7 @@ function App() {
   const [ocrStatus, setOcrStatus] = useState('')
   const [isDragOver, setIsDragOver] = useState(false)
   const [filename, setFilename] = useState(`documento-${new Date().toISOString().slice(0, 10)}.pdf`)
-  const [format, setFormat] = useState('PDF')
+  const [pdfSize, setPdfSize] = useState<'A4' | 'Oficio'>('A4')
   const [showIntro, setShowIntro] = useState(() => localStorage.getItem('ada-scan-intro') !== 'seen')
   const [pdfTool, setPdfTool] = useState('Unir')
   const [pdfFiles, setPdfFiles] = useState<File[]>([])
@@ -108,12 +108,10 @@ function App() {
   const [cropTop, setCropTop] = useState(0)
   const [cropRight, setCropRight] = useState(100)
   const [cropBottom, setCropBottom] = useState(100)
-  const [password, setPassword] = useState('')
   const [annotationCanvasRef, setAnnotationCanvasRef] = useState<HTMLCanvasElement | null>(null)
   const [annotationMode, setAnnotationMode] = useState<'texto' | 'flecha' | 'rectangulo' | 'circulo'>('texto')
   const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
   const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
-  const [gpsConsent, setGpsConsent] = useState(false)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('ada-scan-theme')
     if (saved === 'light' || saved === 'dark') return saved
@@ -623,8 +621,22 @@ function App() {
         ? await pdf.embedPng(bytes)
         : await pdf.embedJpg(bytes)
       const size = image.scale(1)
-      const pdfPage = pdf.addPage([size.width, size.height])
-      pdfPage.drawImage(image, { x: 0, y: 0, width: size.width, height: size.height })
+      const pageSize = pdfSize === 'A4'
+        ? [595.28, 841.89]
+        : [612, 1008]
+      const imageScale = Math.min(
+        (pageSize[0] - 36) / size.width,
+        (pageSize[1] - 36) / size.height,
+      )
+      const width = size.width * imageScale
+      const height = size.height * imageScale
+      const pdfPage = pdf.addPage([pageSize[0], pageSize[1]])
+      pdfPage.drawImage(image, {
+        x: (pageSize[0] - width) / 2,
+        y: (pageSize[1] - height) / 2,
+        width,
+        height,
+      })
       if (page.ocrText) {
         const pdfLib = await import('@pdfme/pdf-lib')
         const font = await pdf.embedFont(pdfLib.StandardFonts.Helvetica)
@@ -650,26 +662,7 @@ function App() {
     pdf.setTitle(filename.replace(/\.[^.]+$/, '') || 'Documento Ada Scan')
     pdf.setCreationDate(new Date())
     pdf.setModificationDate(new Date())
-    if (gpsConsent && navigator.geolocation) {
-      try {
-        const position = await new Promise<GeolocationPosition>((resolve, reject) =>
-          navigator.geolocation.getCurrentPosition(resolve, reject, { maximumAge: 60000, timeout: 5000 }),
-        )
-        pdf.setSubject(`GPS: ${position.coords.latitude.toFixed(6)}, ${position.coords.longitude.toFixed(6)}`)
-      } catch {
-        setMessage('No pude obtener la ubicación. El PDF se generará sin coordenadas.')
-      }
-    }
     const bytes = await pdf.save({ useObjectStreams: false })
-    if (password) {
-      const [{ configure, lock }, pdfLib] = await Promise.all([
-        import('pdf-lib-encrypt'),
-        import('@pdfme/pdf-lib'),
-      ])
-      configure(pdfLib)
-      const encrypted = await lock(bytes, password, { algo: 'aes256' })
-      return new Blob([encrypted], { type: 'application/pdf' })
-    }
     return new Blob([bytes], { type: 'application/pdf' })
   }
 
@@ -678,69 +671,6 @@ function App() {
     if (!blob) return
     await saveBlob(blob, filename.endsWith('.pdf') ? filename : `${filename}.pdf`)
     setMessage('PDF generado.')
-  }
-
-  async function exportAllImages(type: 'image/jpeg' | 'image/png') {
-    if (!pages.length) return
-    const JSZip = (await import('jszip')).default
-    const zip = new JSZip()
-    for (let index = 0; index < pages.length; index += 1) {
-      const bitmap = await createImageBitmap(pages[index].blob)
-      const canvas = document.createElement('canvas')
-      canvas.width = bitmap.width
-      canvas.height = bitmap.height
-      canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
-      bitmap.close()
-      const blob = await new Promise<Blob>((resolve, reject) =>
-        canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo exportar')), type, 0.92),
-      )
-      zip.file(`pagina-${index + 1}.${type === 'image/png' ? 'png' : 'jpg'}`, await blob.arrayBuffer())
-    }
-    const blob = await zip.generateAsync({ type: 'blob' })
-    await saveBlob(blob, `${filename.replace(/\.[^.]+$/, '')}-imagenes.zip`)
-  }
-
-  async function exportText() {
-    const text = pages.map((page, index) => `Página ${index + 1}\n${page.ocrText}`).join('\n\n')
-    await saveBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${filename.replace(/\.[^.]+$/, '')}.txt`)
-  }
-
-  async function exportDocx() {
-    const { Document, Packer, Paragraph, TextRun, ImageRun } = await import('docx')
-    const children = []
-    for (let index = 0; index < pages.length; index += 1) {
-      const page = pages[index]
-      children.push(new Paragraph({
-        children: [new TextRun({ text: `Página ${index + 1}`, bold: true, size: 32 })],
-      }))
-      for (const line of page.ocrText.split('\n').filter(Boolean)) {
-        children.push(new Paragraph({ children: [new TextRun({ text: line, size: 24 })] }))
-      }
-      const bytes = new Uint8Array(await page.blob.arrayBuffer())
-      children.push(new Paragraph({
-        children: [new ImageRun({
-          data: bytes,
-          type: page.blob.type === 'image/png' ? 'png' : 'jpg',
-          transformation: { width: 320, height: 440 },
-        })],
-      }))
-    }
-    const document = new Document({ sections: [{ children }] })
-    const blob = await Packer.toBlob(document)
-    await saveBlob(blob, `${filename.replace(/\.[^.]+$/, '')}.docx`)
-  }
-
-  async function exportXlsx() {
-    const XLSX = await import('xlsx')
-    const rows = pages.map((page, index) => ({
-      Página: index + 1,
-      Texto: page.ocrText,
-    }))
-    const worksheet = XLSX.utils.json_to_sheet(rows)
-    const workbook = XLSX.utils.book_new()
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'OCR')
-    const buffer = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' })
-    await saveBlob(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `${filename.replace(/\.[^.]+$/, '')}.xlsx`)
   }
 
   async function shareExport() {
@@ -921,12 +851,7 @@ function App() {
   }
 
   async function exportSelectedFormat() {
-    if (format === 'PDF') await exportPdf()
-    else if (format === 'TXT') await exportText()
-    else if (format === 'JPG') await exportAllImages('image/jpeg')
-    else if (format === 'PNG') await exportAllImages('image/png')
-    else if (format === 'DOCX') await exportDocx()
-    else if (format === 'XLSX') await exportXlsx()
+    await exportPdf()
   }
 
   async function applyPdfTool() {
@@ -1257,10 +1182,17 @@ function App() {
                 <input className="ada-input mt-1" value={filename} onChange={(event) => setFilename(event.target.value)} />
               </label>
               <fieldset className="mb-4">
-                <legend className="mb-2 font-bold">Formato</legend>
+                <legend className="mb-2 font-bold">Tamaño de página</legend>
                 <div className="grid grid-cols-2 gap-2">
-                  {['PDF', 'JPG', 'PNG', 'TXT', 'DOCX', 'XLSX'].map((name) => (
-                    <button key={name} type="button" className={`ada-chip ${format === name ? 'active' : ''}`} onClick={() => setFormat(name)}>{name}</button>
+                  {(['A4', 'Oficio'] as const).map((size) => (
+                    <button
+                      key={size}
+                      type="button"
+                      className={`ada-chip ${pdfSize === size ? 'active' : ''}`}
+                      onClick={() => setPdfSize(size)}
+                    >
+                      {size}
+                    </button>
                   ))}
                 </div>
               </fieldset>
@@ -1271,14 +1203,6 @@ function App() {
                   <option value="eng">Inglés</option>
                   <option value="por">Portugués</option>
                 </select>
-              </label>
-              <label className="mb-4 block">
-                Contraseña
-                <input className="ada-input mt-1" type="password" placeholder="Elegí una contraseña para este PDF" value={password} onChange={(event) => setPassword(event.target.value)} />
-              </label>
-              <label className="mb-4 flex items-center gap-2">
-                <input type="checkbox" checked={gpsConsent} onChange={(event) => setGpsConsent(event.target.checked)} />
-                Incluir ubicación GPS en metadatos
               </label>
               <button type="button" className="ada-secondary mb-2 min-h-11 w-full" onClick={runOcr} disabled={!pages.length}>Reconocer texto</button>
               {ocrStatus && <p className="ada-status mb-3" role="status">{ocrStatus}</p>}
@@ -1375,32 +1299,34 @@ function App() {
 
       </div>
 
-      <nav className="ada-nav grid grid-cols-3" aria-label="Navegación principal">
-        {navItems.map(({ id, label, icon: Icon }) => (
-          <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)} aria-label={label}>
-            <Icon className="mx-auto mb-1" size={20} />
-            {label}
-          </button>
-        ))}
-      </nav>
+      <div className="ada-bottom-stack">
+        <nav className="ada-nav grid grid-cols-3" aria-label="Navegación principal">
+          {navItems.map(({ id, label, icon: Icon }) => (
+            <button key={id} type="button" className={section === id ? 'active' : ''} onClick={() => setSection(id)} aria-label={label}>
+              <Icon className="mx-auto mb-1" size={20} />
+              {label}
+            </button>
+          ))}
+        </nav>
 
-      <footer className="ada-footer" aria-label="Créditos">
-        <span>Lucas del Reguero Martinez</span>
-        <a
-          href="https://www.linkedin.com/in/lucas-del-reguero-martinez"
-          target="_blank"
-          rel="noreferrer"
-        >
-          LinkedIn
-        </a>
-        <a
-          href="https://github.com/ldelreguero/AdaScan"
-          target="_blank"
-          rel="noreferrer"
-        >
-          GitHub
-        </a>
-      </footer>
+        <footer className="ada-footer" aria-label="Créditos">
+          <span>Lucas del Reguero Martinez</span>
+          <a
+            href="https://www.linkedin.com/in/lucas-del-reguero-martinez"
+            target="_blank"
+            rel="noreferrer"
+          >
+            LinkedIn
+          </a>
+          <a
+            href="https://github.com/ldelreguero/AdaScan"
+            target="_blank"
+            rel="noreferrer"
+          >
+            GitHub
+          </a>
+        </footer>
+      </div>
     </div>
   )
 }
