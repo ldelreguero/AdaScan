@@ -279,16 +279,38 @@ button { cursor: pointer; }
 
 .ada-intro {
   min-height: 100dvh;
-  background: #1E2340;
+  background:
+    radial-gradient(ellipse at 50% 12%, rgba(108, 91, 168, 0.42), transparent 52%),
+    linear-gradient(145deg, #252b50, #1E2340 62%);
   color: #fff;
   display: flex;
-  align-items: flex-end;
-  padding: 24px;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(20px, 5vw, 56px);
 }
 
 .ada-intro-card {
   width: min(560px, 100%);
-  margin: 0 auto 28px;
+  margin: 0 auto;
+  padding: clamp(28px, 6vw, 52px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 28px;
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: 0 24px 70px rgba(8, 10, 28, 0.28);
+  text-align: center;
+  backdrop-filter: blur(12px);
+}
+
+.ada-intro-icon {
+  display: grid;
+  width: 60px;
+  height: 60px;
+  margin: 0 auto 24px;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ECE7F6;
 }
 
 .ada-status {

@@ -72,14 +72,14 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 |---|---|---|
 | RF-01 | Acceso a cámara trasera vía `getUserMedia()` con `facingMode: "environment"` | Alta |
 | RF-02 | Vista previa en tiempo real sin un contorno inestable; la detección se ejecuta al capturar o importar | Alta |
-| RF-03 | Detección automática de cuatro bordes con umbral adaptado al contraste y conservación del original si la confianza es baja | Alta |
+| RF-03 | Detección automática de cuatro bordes con umbral adaptado al contraste; si la confianza es baja, aplicar mejora automática sin guardar una copia original | Alta |
 | RF-04 | Captura manual (botón) | Alta |
 | RF-05 | Modo multi-página: agregar N páginas (N ≥ 1) secuencialmente a un mismo documento | Alta |
 | RF-06 | Retirado del alcance | — |
 | RF-07 | Retirado del alcance | — |
 | RF-08 | **Agregar desde galería**: `input type="file" accept="image/*" multiple` → funciona en Android (galería/archivos) y PC (explorador) | Alta |
 | RF-09 | **Drag & drop** de imágenes en PC (zona de drop con `ondragover`/`ondrop`) | Media |
-| RF-10 | Si no hay bordes con contraste/confianza suficiente, conservar la imagen original sin detener la importación; permitir conservarla manualmente | Media |
+| RF-10 | Si no hay bordes con contraste/confianza suficiente, aplicar el filtro automático sin guardar una copia original y continuar la importación; informar si una imagen no pudo procesarse | Media |
 | RF-11 | Mostrar miniaturas de las imágenes importadas antes de procesar, con opción de eliminar/reordenar | Alta |
 | RF-12 | Permitir mezclar fuentes: páginas de cámara + páginas de galería en el mismo documento | Alta |
 
@@ -390,7 +390,7 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 1. Usuario abre la URL → PWA carga (SW sirve assets cacheados si está offline)
 2. Al iniciar: indexarPendientes() → procesar OCR de documentos sin completar
 3. Usuario pulsa "Escanear" → getUserMedia() → vista previa + detección de bordes
-4. Captura manual → modal de mejora → detección de cuatro esquinas + homografía automática; si falla, conservar original e informar
+4. Captura manual → modal de mejora → detección de cuatro esquinas + homografía automática; si falla, aplicar mejora automática y no guardar una copia del original
 5. Usuario repite (N páginas) o agrega desde galería (input file / drag & drop)
 6. Usuario reordena / elimina / edita páginas
 7. (Opcional) Usuario pulsa "Reconocer texto" → Tesseract.js (Worker) → OCR
@@ -465,7 +465,7 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | ID | Criterio |
 |---|---|
 | CA-01 | Al abrir la URL en Chrome del A14, la app carga en < 5 s y la cámara se inicia en < 2 s |
-| CA-02 | Al capturar un documento, la detección de cuatro esquinas y la corrección por homografía se ejecutan automáticamente; si no se detecta, se conserva la imagen original y se informa |
+| CA-02 | Al capturar un documento, la detección de cuatro esquinas y la corrección por homografía se ejecutan automáticamente; si no se detecta, se aplica una mejora automática sin guardar una copia original y se informa |
 | CA-03 | Al aplicar un filtro (B/N, Auto, etc.), el resultado se visualiza en < 3 s |
 | CA-04 | Al ejecutar OCR en una página A4 con texto impreso en español, el resultado se muestra en < 8 s con > 90% de precisión |
 | CA-05 | El PDF exportado es abrible en cualquier lector, tiene la capa de texto OCR y la contraseña (si se configura) |

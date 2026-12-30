@@ -2,7 +2,7 @@ import {
   useEffect, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent,
 } from 'react'
 import {
-  Archive, Camera, FilePlus2, Files, FolderInput, Home, ImagePlus,
+  Archive, Camera, ChevronLeft, ChevronRight, FilePlus2, Files, FolderInput, Home, ImagePlus,
   Languages, Moon, ScanLine, Share2, Sun, Trash2,
   Upload, Download, RotateCw, RotateCcw, Copy,
 } from 'lucide-react'
@@ -21,7 +21,7 @@ interface PageItem {
   url: string
   ocrText: string
   searchablePdf?: Uint8Array
-  originalBlob: Blob
+  baseBlob: Blob
 }
 
 interface DetectedCorner { x: number; y: number }
@@ -116,19 +116,72 @@ async function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Pr
   })
 }
 
+async function enhanceImageWithoutPerspective(blob: Blob): Promise<Blob> {
+  const bitmap = await createBitmapFromBlob(blob)
+  const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
+  return await new Promise((resolve, reject) => {
+    let settled = false
+    const timeout = window.setTimeout(() => fail(new Error('La mejora automática tardó demasiado.')), 20000)
+    const finish = () => {
+      settled = true
+      window.clearTimeout(timeout)
+      worker.terminate()
+    }
+    const fail = (error: Error) => {
+      if (settled) return
+      finish()
+      reject(error)
+    }
+
+    worker.onmessage = (event: MessageEvent<CvWorkerResponse>) => {
+      if (settled) return
+      if (!event.data.ok || !event.data.blob) {
+        fail(new Error(event.data.error ?? 'No se pudo mejorar la imagen.'))
+        return
+      }
+      finish()
+      resolve(event.data.blob)
+    }
+    worker.onerror = () => fail(new Error('No se pudo iniciar la mejora automática.'))
+    try {
+      worker.postMessage({ type: 'filter', bitmap, filter: 'Auto' }, [bitmap])
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen para mejorar.'))
+    }
+  })
+}
+
 async function improveImageAutomatically(blob: Blob): Promise<{
   blob: Blob
   corrected: boolean
-  confidence?: number
+  note?: string
 }> {
-  const detection = await detectCornersFromBlob(blob)
-  if (!detection || detection.confidence < MIN_AUTO_CORRECTION_CONFIDENCE) {
-    return { blob, corrected: false, confidence: detection?.confidence }
+  let detection: DetectedDocument | null
+  try {
+    detection = await detectCornersFromBlob(blob)
+  } catch (error) {
+    return {
+      blob: await enhanceImageWithoutPerspective(blob),
+      corrected: false,
+      note: error instanceof Error ? error.message : 'Falló la detección de bordes.',
+    }
   }
-  return {
-    blob: await correctPerspectiveBlob(blob, detection.corners),
-    corrected: true,
-    confidence: detection.confidence,
+
+  if (!detection || detection.confidence < MIN_AUTO_CORRECTION_CONFIDENCE) {
+    return { blob: await enhanceImageWithoutPerspective(blob), corrected: false }
+  }
+
+  try {
+    return {
+      blob: await correctPerspectiveBlob(blob, detection.corners),
+      corrected: true,
+    }
+  } catch (error) {
+    return {
+      blob: await enhanceImageWithoutPerspective(blob),
+      corrected: false,
+      note: error instanceof Error ? error.message : 'Falló la corrección de perspectiva.',
+    }
   }
 }
 
@@ -400,14 +453,14 @@ function App() {
 
       try {
         const result = await improveImageAutomatically(originalBlob)
-        addBlobs([result.blob], [originalBlob])
+        addBlobs([result.blob])
         setMessage(result.corrected
           ? 'Captura mejorada automáticamente con la perspectiva corregida.'
-          : 'No encontré bordes con suficiente contraste; guardé la captura original.')
+          : 'No encontré bordes confiables; apliqué mejora automática sin conservar la captura original.')
+        if (result.note) setMessage(`Apliqué una mejora automática sin corregir la perspectiva. ${result.note}`)
       } catch (error) {
-        addBlobs([originalBlob])
         const detail = error instanceof Error ? error.message : 'Error desconocido.'
-        setMessage(`No pude mejorar la captura; guardé la original. ${detail}`)
+        setMessage(`No pude mejorar la captura y no guardé la original. ${detail}`)
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No pude capturar la imagen.')
@@ -416,16 +469,18 @@ function App() {
     }
   }
 
-  function addBlobs(blobs: Blob[], originalBlobs: Blob[] = blobs) {
+  function addBlobs(blobs: Blob[]) {
     const items = blobs.flatMap((blob, index) => blob.type.startsWith('image/') ? [{
       id: crypto.randomUUID(),
       name: `Página ${pages.length + index + 1}`,
       blob,
       url: URL.createObjectURL(blob),
       ocrText: '',
-      originalBlob: originalBlobs[index] ?? blob,
+      baseBlob: blob,
     }] : [])
+    if (!items.length) return
     setPages((current) => [...current, ...items])
+    setActivePageIndex(pages.length + items.length - 1)
     setSection('editar')
   }
 
@@ -439,31 +494,27 @@ function App() {
     setIsImprovingCapture(true)
     setMessage('Analizando contraste y corrigiendo automáticamente las imágenes.')
     const processed: Blob[] = []
-    const originals: Blob[] = []
     let correctedCount = 0
-    let unchangedCount = 0
+    let fallbackCount = 0
+    let skippedCount = 0
     let firstError = ''
     try {
       for (const original of images) {
         try {
           const result = await improveImageAutomatically(original)
           processed.push(result.blob)
-          originals.push(original)
           if (result.corrected) correctedCount += 1
-          else unchangedCount += 1
+          else fallbackCount += 1
+          if (result.note && !firstError) firstError = result.note
         } catch (error) {
-          processed.push(original)
-          originals.push(original)
-          unchangedCount += 1
+          skippedCount += 1
           if (!firstError) firstError = error instanceof Error ? error.message : 'Error desconocido.'
         }
       }
 
-      addBlobs(processed, originals)
-      const summary = `Análisis automático finalizado: ${correctedCount} corregida${correctedCount === 1 ? '' : 's'}; ${unchangedCount} original${unchangedCount === 1 ? '' : 'es'} conservada${unchangedCount === 1 ? '' : 's'} por falta de confianza.`
-      setMessage(firstError
-        ? `${summary} Error de análisis: ${firstError}`
-        : summary)
+      addBlobs(processed)
+      const summary = `Análisis automático finalizado: ${correctedCount} con perspectiva corregida; ${fallbackCount} con mejora automática sin conservar el original; ${skippedCount} omitida${skippedCount === 1 ? '' : 's'} por error.`
+      setMessage(firstError ? `${summary} ${firstError}` : summary)
     } finally {
       setIsImprovingCapture(false)
     }
@@ -620,8 +671,8 @@ function App() {
   function resetImageChanges() {
     setPages((current) => current.map((page) => ({
       ...page,
-      blob: page.originalBlob,
-      url: URL.createObjectURL(page.originalBlob),
+      blob: page.baseBlob,
+      url: URL.createObjectURL(page.baseBlob),
       ocrText: '',
     })))
     setFilter('Auto')
@@ -1063,7 +1114,7 @@ function App() {
       blob: page.blob,
       url: URL.createObjectURL(page.blob),
       ocrText: page.ocrText,
-      originalBlob: page.blob,
+      baseBlob: page.blob,
       searchablePdf: page.searchablePdf
         ? new Uint8Array(await page.searchablePdf.arrayBuffer())
         : undefined,
@@ -1177,15 +1228,16 @@ function App() {
     return (
       <main className="ada-intro">
         <div className="ada-intro-card">
-          <h1 className="mb-6 text-5xl font-bold sm:text-6xl">Ada Scan</h1>
-          <p className="mb-2 text-xl">Tus documentos se procesan en tu equipo.</p>
-          <p className="mb-8 max-w-md text-slate-200">
+          <div className="ada-intro-icon" aria-hidden="true"><ScanLine size={30} /></div>
+          <h1 className="mb-4 text-5xl font-bold tracking-tight sm:text-6xl">Ada Scan</h1>
+          <p className="mb-3 text-xl font-semibold">Tus documentos se procesan en tu equipo.</p>
+          <p className="mx-auto mb-8 max-w-md text-slate-200">
             Soy Ada. Escaneo y ordeno tus documentos de tu oficina. Sin cuenta y sin publicidad.
           </p>
-          <button type="button" className="mb-4 min-h-14 w-full rounded-xl bg-white px-5 font-semibold text-[#1E2340]" onClick={startIntro}>
+          <button type="button" className="mx-auto mb-5 min-h-14 w-full max-w-xs rounded-xl bg-white px-5 font-semibold text-[#1E2340] shadow-lg transition hover:bg-[#ECE7F6]" onClick={startIntro}>
             Empezar
           </button>
-          <p className="text-sm text-slate-300">Lo que compartas o exportes sale de la app: revisalo antes.</p>
+          <p className="mx-auto max-w-sm text-sm leading-relaxed text-slate-300">Lo que compartas o exportes sale de la app: revisalo antes.</p>
         </div>
       </main>
     )
@@ -1283,7 +1335,7 @@ function App() {
             </div>
             <div className="ada-panel overflow-hidden">
               <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
-              <p className="px-3 pt-2 text-sm text-slate-600">La imagen se analizará automáticamente al capturarla o importarla. Si los bordes no son claros, se conservará el original.</p>
+              <p className="px-3 pt-2 text-sm text-slate-600">La imagen se analizará automáticamente al capturarla o importarla. Si no se detecta la perspectiva, se aplicará una mejora automática sin guardar una copia original.</p>
               <div className="p-3">
                 <div className="grid grid-cols-2 gap-2">
                   <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera} disabled={isImprovingCapture}>
@@ -1313,10 +1365,32 @@ function App() {
                 Soltá las imágenes para agregarlas como páginas.
               </div>
             )}
-            <div className="mb-4 flex items-center justify-between">
+            <div className="mb-4 flex items-center justify-between gap-2">
               <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('escanear')}>Atrás</button>
-              <h1 className="text-2xl font-bold">Editar página</h1>
-              <span className="text-sm text-slate-600">{pages.length ? `Página ${activePageIndex + 1} de ${pages.length}` : 'Sin páginas'}</span>
+              <h1 className="text-xl font-bold sm:text-2xl">Editar página</h1>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  className="ada-secondary grid h-10 w-10 place-items-center"
+                  aria-label="Página anterior"
+                  onClick={() => setActivePageIndex((index) => Math.max(0, index - 1))}
+                  disabled={activePageIndex <= 0}
+                >
+                  <ChevronLeft size={20} aria-hidden="true" />
+                </button>
+                <span className="min-w-[4.5rem] text-center text-xs text-slate-600 sm:text-sm" aria-live="polite">
+                  {pages.length ? `Página ${activePageIndex + 1} de ${pages.length}` : 'Sin páginas'}
+                </span>
+                <button
+                  type="button"
+                  className="ada-secondary grid h-10 w-10 place-items-center"
+                  aria-label="Página siguiente"
+                  onClick={() => setActivePageIndex((index) => Math.min(pages.length - 1, index + 1))}
+                  disabled={activePageIndex >= pages.length - 1}
+                >
+                  <ChevronRight size={20} aria-hidden="true" />
+                </button>
+              </div>
             </div>
             {pages[activePageIndex] ? (
               <div className="ada-panel mb-4 p-3 text-center">
@@ -1335,6 +1409,7 @@ function App() {
                     onPointerMove={updateCropDrag}
                     onPointerUp={endCropDrag}
                     onPointerCancel={endCropDrag}
+                    onLostPointerCapture={endCropDrag}
                   >
                     {detectedCorners && imagePreviewRef.current && (
                       <polygon
@@ -1358,17 +1433,27 @@ function App() {
                       pointerEvents="none"
                     />
                     {cropHandles.map((handle) => (
-                      <circle
-                        key={handle.id}
-                        cx={handle.x}
-                        cy={handle.y}
-                        r="2"
-                        fill="#5B3E96"
-                        stroke="#fff"
-                        strokeWidth="0.8"
-                        className="cursor-move"
-                        onPointerDown={(event) => beginCropDrag(handle.id, event)}
-                      />
+                      <g key={handle.id}>
+                        <circle
+                          cx={handle.x}
+                          cy={handle.y}
+                          r="8"
+                          fill="transparent"
+                          pointerEvents="all"
+                          className="touch-none cursor-move"
+                          onPointerDown={(event) => beginCropDrag(handle.id, event)}
+                        />
+                        <circle
+                          cx={handle.x}
+                          cy={handle.y}
+                          r="2"
+                          fill="#5B3E96"
+                          stroke="#fff"
+                          strokeWidth="0.8"
+                          pointerEvents="none"
+                          aria-hidden="true"
+                        />
+                      </g>
                     ))}
                   </svg>
                 </div>
