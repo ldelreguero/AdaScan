@@ -1,5 +1,6 @@
 import { orderQuadrilateral } from '../lib/corners'
-import { detectQuadrilateralFromEdges } from '../lib/documentDetection'
+import { createAdaptiveEdgeMap } from '../lib/adaptiveEdges'
+import { detectQuadrilateralCandidateFromEdges } from '../lib/documentDetection'
 
 interface CvPoint { x: number; y: number }
 type CvRequest =
@@ -10,7 +11,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
-function detectCorners(bitmap: ImageBitmap): CvPoint[] | null {
+function detectCorners(bitmap: ImageBitmap): { corners: CvPoint[]; confidence: number } | null {
   const scale = Math.min(1, 900 / Math.max(bitmap.width, bitmap.height))
   const width = Math.max(80, Math.round(bitmap.width * scale))
   const height = Math.max(80, Math.round(bitmap.height * scale))
@@ -20,28 +21,18 @@ function detectCorners(bitmap: ImageBitmap): CvPoint[] | null {
   context.drawImage(bitmap, 0, 0, width, height)
   const pixels = context.getImageData(0, 0, width, height).data
   const gray = new Uint8Array(width * height)
-  const edges = new Uint8Array(width * height)
   for (let index = 0, pixel = 0; index < pixels.length; index += 4, pixel += 1) {
     gray[pixel] = Math.round(pixels[index] * 0.299 + pixels[index + 1] * 0.587 + pixels[index + 2] * 0.114)
   }
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
-      const index = y * width + x
-      const gx =
-        -gray[index - width - 1] + gray[index - width + 1]
-        - 2 * gray[index - 1] + 2 * gray[index + 1]
-        - gray[index + width - 1] + gray[index + width + 1]
-      const gy =
-        -gray[index - width - 1] - 2 * gray[index - width] - gray[index - width + 1]
-        + gray[index + width - 1] + 2 * gray[index + width] + gray[index + width + 1]
-      edges[index] = Math.hypot(gx, gy) > 85 ? 1 : 0
-    }
-  }
-  const best = detectQuadrilateralFromEdges(edges, width, height)
-  if (!best) return null
+  const { edges } = createAdaptiveEdgeMap(gray, width, height)
+  const detection = detectQuadrilateralCandidateFromEdges(edges, width, height)
+  if (!detection) return null
   const scaleX = bitmap.width / width
   const scaleY = bitmap.height / height
-  return best.map((point) => ({ x: point.x * scaleX, y: point.y * scaleY }))
+  return {
+    corners: detection.corners.map((point) => ({ x: point.x * scaleX, y: point.y * scaleY })),
+    confidence: detection.confidence,
+  }
 }
 
 function solveHomography(source: CvPoint[], destination: CvPoint[]): number[] {
@@ -99,8 +90,8 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
   const { bitmap } = event.data
   try {
     if (event.data.type === 'detect') {
-      const corners = await detectCorners(bitmap)
-      self.postMessage({ ok: true, corners })
+      const detection = await detectCorners(bitmap)
+      self.postMessage({ ok: true, detection })
       return
     }
 
@@ -146,18 +137,32 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
         const denominator = inverse[6] * x + inverse[7] * y + inverse[8]
         const sx = (inverse[0] * x + inverse[1] * y + inverse[2]) / denominator
         const sy = (inverse[3] * x + inverse[4] * y + inverse[5]) / denominator
-        const ix = Math.round(clamp(sx, 0, bitmap.width - 1))
-        const iy = Math.round(clamp(sy, 0, bitmap.height - 1))
-        const sourceIndex = (iy * bitmap.width + ix) * 4
         const outputIndex = (y * width + x) * 4
-        outputPixels.data[outputIndex] = sourcePixels[sourceIndex]
-        outputPixels.data[outputIndex + 1] = sourcePixels[sourceIndex + 1]
-        outputPixels.data[outputIndex + 2] = sourcePixels[sourceIndex + 2]
+        if (!Number.isFinite(sx) || !Number.isFinite(sy)) throw new Error('La perspectiva detectada no es válida')
+        const sourceX = clamp(sx, 0, bitmap.width - 1)
+        const sourceY = clamp(sy, 0, bitmap.height - 1)
+        const left = Math.floor(sourceX)
+        const top = Math.floor(sourceY)
+        const right = Math.min(left + 1, bitmap.width - 1)
+        const bottom = Math.min(top + 1, bitmap.height - 1)
+        const horizontal = sourceX - left
+        const vertical = sourceY - top
+        const topLeft = (top * bitmap.width + left) * 4
+        const topRight = (top * bitmap.width + right) * 4
+        const bottomLeft = (bottom * bitmap.width + left) * 4
+        const bottomRight = (bottom * bitmap.width + right) * 4
+        for (let channel = 0; channel < 3; channel += 1) {
+          const upper = sourcePixels[topLeft + channel] * (1 - horizontal)
+            + sourcePixels[topRight + channel] * horizontal
+          const lower = sourcePixels[bottomLeft + channel] * (1 - horizontal)
+            + sourcePixels[bottomRight + channel] * horizontal
+          outputPixels.data[outputIndex + channel] = Math.round(upper * (1 - vertical) + lower * vertical)
+        }
         outputPixels.data[outputIndex + 3] = 255
       }
     }
     outputContext.putImageData(outputPixels, 0, 0)
-    const blob = await output.convertToBlob({ type: 'image/jpeg', quality: 0.92 })
+    const blob = await output.convertToBlob({ type: 'image/jpeg', quality: 0.95 })
     self.postMessage({ ok: true, blob })
   } catch (error) {
     self.postMessage({ ok: false, error: error instanceof Error ? error.message : 'Error de bordes' })

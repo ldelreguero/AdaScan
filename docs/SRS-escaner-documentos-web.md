@@ -71,15 +71,15 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | ID | Requisito | Prioridad |
 |---|---|---|
 | RF-01 | Acceso a cámara trasera vía `getUserMedia()` con `facingMode: "environment"` | Alta |
-| RF-02 | Vista previa en tiempo real con overlay de detección de bordes | Alta |
-| RF-03 | Detección automática de bordes del documento (4 puntos) | Alta |
+| RF-02 | Vista previa en tiempo real sin un contorno inestable; la detección se ejecuta al capturar o importar | Alta |
+| RF-03 | Detección automática de cuatro bordes con umbral adaptado al contraste y conservación del original si la confianza es baja | Alta |
 | RF-04 | Captura manual (botón) | Alta |
 | RF-05 | Modo multi-página: agregar N páginas (N ≥ 1) secuencialmente a un mismo documento | Alta |
 | RF-06 | Retirado del alcance | — |
 | RF-07 | Retirado del alcance | — |
 | RF-08 | **Agregar desde galería**: `input type="file" accept="image/*" multiple` → funciona en Android (galería/archivos) y PC (explorador) | Alta |
 | RF-09 | **Drag & drop** de imágenes en PC (zona de drop con `ondragover`/`ondrop`) | Media |
-| RF-10 | Si la imagen ya viene bien enmarcada, ofrecer botón "Usar como está" (saltar detección de bordes) | Media |
+| RF-10 | Si no hay bordes con contraste/confianza suficiente, conservar la imagen original sin detener la importación; permitir conservarla manualmente | Media |
 | RF-11 | Mostrar miniaturas de las imágenes importadas antes de procesar, con opción de eliminar/reordenar | Alta |
 | RF-12 | Permitir mezclar fuentes: páginas de cámara + páginas de galería en el mismo documento | Alta |
 
@@ -87,7 +87,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 
 | ID | Requisito | Prioridad |
 |---|---|---|
-| RF-13 | Corrección de perspectiva (homografía) | Alta |
+| RF-13 | Corrección automática de perspectiva (homografía) al capturar o importar imágenes, con remuestreo interpolado | Alta |
 | RF-14 | Filtro "Auto" (detección de tipo de documento + mejor filtro) | Alta |
 | RF-15 | Filtro "B/N" (binarización adaptativa) | Alta |
 | RF-16 | Filtro "Grayscale" | Alta |

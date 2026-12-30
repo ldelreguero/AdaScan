@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { detectQuadrilateralFromEdges } from './documentDetection'
+import {
+  detectQuadrilateralCandidateFromEdges,
+  detectQuadrilateralFromEdges,
+} from './documentDetection'
 
 function drawLine(
   edges: Uint8Array,
@@ -34,6 +37,7 @@ describe('detectQuadrilateralFromEdges', () => {
       expect(Math.abs(corners![index].x - expected[index][0])).toBeLessThan(2)
       expect(Math.abs(corners![index].y - expected[index][1])).toBeLessThan(2)
     }
+    expect(detectQuadrilateralCandidateFromEdges(edges, width, height)?.confidence).toBeGreaterThan(0.7)
   })
 
   it('returns no candidate for an empty edge map', () => {

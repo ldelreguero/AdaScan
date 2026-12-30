@@ -12,6 +12,11 @@ interface LinePair {
   angle: number
 }
 
+export interface QuadrilateralDetection {
+  corners: Corner[]
+  confidence: number
+}
+
 function lineAngleDifference(left: number, right: number): number {
   const difference = Math.abs(left - right)
   return Math.min(difference, Math.PI - difference)
@@ -61,6 +66,37 @@ function isConvex(corners: Corner[]): boolean {
     sign = nextSign
   }
   return true
+}
+
+function measureBoundarySupport(corners: Corner[], edges: Uint8Array, width: number, height: number): number[] {
+  return corners.map((start, index) => {
+    const end = corners[(index + 1) % corners.length]
+    const dx = end.x - start.x
+    const dy = end.y - start.y
+    const length = Math.hypot(dx, dy)
+    const normalX = -dy / length
+    const normalY = dx / length
+    const samples = Math.max(12, Math.ceil(length / 5))
+    let supported = 0
+
+    for (let sample = 1; sample < samples; sample += 1) {
+      const ratio = sample / samples
+      const x = start.x + dx * ratio
+      const y = start.y + dy * ratio
+      let found = false
+      for (const offset of [-4, -2, 0, 2, 4]) {
+        const px = Math.round(x + normalX * offset)
+        const py = Math.round(y + normalY * offset)
+        if (px >= 0 && px < width && py >= 0 && py < height && edges[py * width + px]) {
+          found = true
+          break
+        }
+      }
+      if (found) supported += 1
+    }
+
+    return supported / (samples - 1)
+  })
 }
 
 function strongestLines(edges: Uint8Array, width: number, height: number): HoughLine[] {
@@ -134,9 +170,10 @@ function makeLinePair(first: HoughLine, second: HoughLine): LinePair | null {
 function evaluateQuad(
   first: LinePair,
   second: LinePair,
+  edges: Uint8Array,
   width: number,
   height: number,
-): { corners: Corner[]; score: number } | null {
+): QuadrilateralDetection & { score: number } | null {
   if (lineAngleDifference(first.angle, second.angle) < 0.42) return null
   const rawCorners = [
     intersect(first.first, second.first),
@@ -149,8 +186,8 @@ function evaluateQuad(
   if (intersections.length !== 4) return null
   const corners = orderQuadrilateral(intersections)
   if (!isConvex(corners)) return null
-  if (corners.some((point) => point.x < -width * 0.04 || point.x > width * 1.04
-    || point.y < -height * 0.04 || point.y > height * 1.04)) return null
+  if (corners.some((point) => point.x < -width * 0.01 || point.x > width * 1.01
+    || point.y < -height * 0.01 || point.y > height * 1.01)) return null
   const area = areaOf(corners)
   const areaRatio = area / (width * height)
   if (areaRatio < 0.08 || areaRatio > 0.98) return null
@@ -160,20 +197,25 @@ function evaluateQuad(
     const next = corners[(index + 1) % corners.length]
     if (Math.hypot(next.x - point.x, next.y - point.y) < minSide) return null
   }
+  const sideSupport = measureBoundarySupport(corners, edges, width, height)
+  const meanSupport = sideSupport.reduce((sum, support) => sum + support, 0) / sideSupport.length
+  const weakestSide = Math.min(...sideSupport)
+  const confidence = meanSupport * 0.65 + weakestSide * 0.35
+  if (meanSupport < 0.28 || weakestSide < 0.12) return null
   const score = (
     first.first.votes + first.second.votes + second.first.votes + second.second.votes
-  ) * Math.sqrt(areaRatio)
-  return { corners, score }
+  ) * Math.sqrt(areaRatio) * (0.25 + confidence)
+  return { corners, confidence, score }
 }
 
-export function detectQuadrilateralFromEdges(
+export function detectQuadrilateralCandidateFromEdges(
   edges: Uint8Array,
   width: number,
   height: number,
-): Corner[] | null {
+): QuadrilateralDetection | null {
   if (width < 3 || height < 3 || edges.length !== width * height) return null
   const lines = strongestLines(edges, width, height)
-  let best: { corners: Corner[]; score: number } | null = null
+  let best: (QuadrilateralDetection & { score: number }) | null = null
   for (let first = 0; first < lines.length - 3; first += 1) {
     for (let second = first + 1; second < lines.length - 2; second += 1) {
       for (let third = second + 1; third < lines.length - 1; third += 1) {
@@ -191,12 +233,20 @@ export function detectQuadrilateralFromEdges(
             const firstLinePair = makeLinePair(firstPair[0], firstPair[1])
             const secondLinePair = makeLinePair(secondPair[0], secondPair[1])
             if (!firstLinePair || !secondLinePair) continue
-            const candidate = evaluateQuad(firstLinePair, secondLinePair, width, height)
+            const candidate = evaluateQuad(firstLinePair, secondLinePair, edges, width, height)
             if (candidate && (!best || candidate.score > best.score)) best = candidate
           }
         }
       }
     }
   }
-  return best?.corners ?? null
+  return best ? { corners: best.corners, confidence: best.confidence } : null
+}
+
+export function detectQuadrilateralFromEdges(
+  edges: Uint8Array,
+  width: number,
+  height: number,
+): Corner[] | null {
+  return detectQuadrilateralCandidateFromEdges(edges, width, height)?.corners ?? null
 }

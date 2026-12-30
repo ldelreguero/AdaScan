@@ -10,9 +10,6 @@ import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
 import { parsePageRange } from './lib/pdfRange'
 import { validateDocumentFile, validateImageFiles } from './lib/fileValidation'
-import {
-  createLiveCornerTracker, mapCornersToObjectContain, updateLiveCornerTracker,
-} from './lib/liveCorners'
 
 type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas'
 type FilterName = 'Auto' | 'Blanco y negro' | 'Grises' | 'Color' | 'Sin sombras'
@@ -28,12 +25,18 @@ interface PageItem {
 }
 
 interface DetectedCorner { x: number; y: number }
+interface DetectedDocument {
+  corners: DetectedCorner[]
+  confidence: number
+}
 interface CvWorkerResponse {
   ok: boolean
-  corners?: DetectedCorner[] | null
+  detection?: DetectedDocument | null
   blob?: Blob
   error?: string
 }
+
+const MIN_AUTO_CORRECTION_CONFIDENCE = 0.35
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
@@ -43,7 +46,7 @@ function createCvWorker(): Worker {
   return new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
 }
 
-async function detectCornersFromBlob(blob: Blob): Promise<DetectedCorner[] | null> {
+async function detectCornersFromBlob(blob: Blob): Promise<DetectedDocument | null> {
   const bitmap = await createBitmapFromBlob(blob)
   const worker = createCvWorker()
   return await new Promise((resolve, reject) => {
@@ -67,7 +70,7 @@ async function detectCornersFromBlob(blob: Blob): Promise<DetectedCorner[] | nul
         return
       }
       finish()
-      resolve(event.data.corners ?? null)
+      resolve(event.data.detection ?? null)
     }
     worker.onerror = () => fail(new Error('No se pudo iniciar el detector de esquinas.'))
     try {
@@ -111,6 +114,22 @@ async function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Pr
       fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen para corregir.'))
     }
   })
+}
+
+async function improveImageAutomatically(blob: Blob): Promise<{
+  blob: Blob
+  corrected: boolean
+  confidence?: number
+}> {
+  const detection = await detectCornersFromBlob(blob)
+  if (!detection || detection.confidence < MIN_AUTO_CORRECTION_CONFIDENCE) {
+    return { blob, corrected: false, confidence: detection?.confidence }
+  }
+  return {
+    blob: await correctPerspectiveBlob(blob, detection.corners),
+    corrected: true,
+    confidence: detection.confidence,
+  }
 }
 
 function downloadBlobDirectly(blob: Blob, filename: string) {
@@ -232,7 +251,6 @@ function App() {
   const [cropRight, setCropRight] = useState(100)
   const [cropBottom, setCropBottom] = useState(100)
   const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
-  const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
   const cropDragRef = useRef<{ handle: string; rect: DOMRect } | null>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('ada-scan-theme')
@@ -310,63 +328,6 @@ function App() {
     return () => window.clearTimeout(timer)
   }, [language])
 
-  useEffect(() => {
-    if (!stream || section !== 'escanear') return
-    const video = videoRef.current
-    if (!video) return
-    let inProgress = false
-    let frameSize = { width: 0, height: 0 }
-    const tracker = createLiveCornerTracker()
-    const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
-    worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null }>) => {
-      inProgress = false
-      const candidate = event.data.ok && event.data.corners
-        ? mapCornersToObjectContain(
-          event.data.corners,
-          frameSize.width,
-          frameSize.height,
-          video.clientWidth,
-          video.clientHeight,
-        )
-        : null
-      setLiveCorners(updateLiveCornerTracker(tracker, candidate, performance.now()))
-    }
-    worker.onerror = () => {
-      inProgress = false
-      setLiveCorners(updateLiveCornerTracker(tracker, null, performance.now()))
-      setMessage('No pude analizar los bordes de la cámara.')
-    }
-    const timer = window.setInterval(() => {
-      if (inProgress) return
-      const video = videoRef.current
-      if (!video || video.readyState < 2) return
-      const canvas = document.createElement('canvas')
-      const scale = Math.min(1, 900 / Math.max(video.videoWidth, video.videoHeight))
-      canvas.width = Math.round(video.videoWidth * scale)
-      canvas.height = Math.round(video.videoHeight * scale)
-      const context = canvas.getContext('2d')
-      if (!context) return
-      context.drawImage(video, 0, 0, canvas.width, canvas.height)
-      inProgress = true
-      void new Promise<Blob>((resolve, reject) => {
-        canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('No se pudo analizar el encuadre')), 'image/jpeg', 0.75)
-      }).then(async (blob) => {
-        const bitmap = await createBitmapFromBlob(blob)
-        frameSize = { width: canvas.width, height: canvas.height }
-        worker.postMessage({ type: 'detect', bitmap }, [bitmap])
-      }).catch((error: unknown) => {
-        inProgress = false
-        setLiveCorners(updateLiveCornerTracker(tracker, null, performance.now()))
-        setMessage(error instanceof Error ? error.message : 'No pude analizar el encuadre.')
-      })
-    }, 700)
-    return () => {
-      window.clearInterval(timer)
-      worker.terminate()
-      setLiveCorners(null)
-    }
-  }, [stream, section])
-
   function startIntro() {
     localStorage.setItem('ada-scan-intro', 'seen')
     setShowIntro(false)
@@ -438,15 +399,11 @@ function App() {
       )
 
       try {
-        const corners = await detectCornersFromBlob(originalBlob)
-        if (!corners) {
-          addBlobs([originalBlob])
-          setMessage('No encontré cuatro esquinas; guardé la captura original sin corregir.')
-          return
-        }
-        const correctedBlob = await correctPerspectiveBlob(originalBlob, corners)
-        addBlobs([correctedBlob], [originalBlob])
-        setMessage('Captura mejorada automáticamente.')
+        const result = await improveImageAutomatically(originalBlob)
+        addBlobs([result.blob], [originalBlob])
+        setMessage(result.corrected
+          ? 'Captura mejorada automáticamente con la perspectiva corregida.'
+          : 'No encontré bordes con suficiente contraste; guardé la captura original.')
       } catch (error) {
         addBlobs([originalBlob])
         const detail = error instanceof Error ? error.message : 'Error desconocido.'
@@ -472,6 +429,46 @@ function App() {
     setSection('editar')
   }
 
+  async function addImagesAutomatically(images: Blob[]) {
+    if (!images.length) return
+    if (isImprovingCapture) {
+      setMessage('Esperá a que termine el análisis de la captura actual.')
+      return
+    }
+
+    setIsImprovingCapture(true)
+    setMessage('Analizando contraste y corrigiendo automáticamente las imágenes.')
+    const processed: Blob[] = []
+    const originals: Blob[] = []
+    let correctedCount = 0
+    let unchangedCount = 0
+    let firstError = ''
+    try {
+      for (const original of images) {
+        try {
+          const result = await improveImageAutomatically(original)
+          processed.push(result.blob)
+          originals.push(original)
+          if (result.corrected) correctedCount += 1
+          else unchangedCount += 1
+        } catch (error) {
+          processed.push(original)
+          originals.push(original)
+          unchangedCount += 1
+          if (!firstError) firstError = error instanceof Error ? error.message : 'Error desconocido.'
+        }
+      }
+
+      addBlobs(processed, originals)
+      const summary = `Análisis automático finalizado: ${correctedCount} corregida${correctedCount === 1 ? '' : 's'}; ${unchangedCount} original${unchangedCount === 1 ? '' : 'es'} conservada${unchangedCount === 1 ? '' : 's'} por falta de confianza.`
+      setMessage(firstError
+        ? `${summary} Error de análisis: ${firstError}`
+        : summary)
+    } finally {
+      setIsImprovingCapture(false)
+    }
+  }
+
   function onFiles(event: ChangeEvent<HTMLInputElement>) {
     if (!event.target.files) return
     const files = Array.from(event.target.files)
@@ -481,7 +478,8 @@ function App() {
       event.target.value = ''
       return
     }
-    addBlobs(files)
+    event.target.value = ''
+    void addImagesAutomatically(files)
   }
 
   function onDrop(event: DragEvent<HTMLElement>) {
@@ -494,7 +492,7 @@ function App() {
       setMessage(validationError)
       return
     }
-    addBlobs(files)
+    void addImagesAutomatically(files)
   }
 
   function onDragOver(event: DragEvent<HTMLElement>) {
@@ -684,13 +682,13 @@ function App() {
     setDetectedCorners(null)
     setMessage('Detectando cuatro esquinas...')
     try {
-      const corners = await detectCornersFromBlob(page.blob)
-      if (!corners) {
+      const detection = await detectCornersFromBlob(page.blob)
+      if (!detection) {
         setMessage('No encontré cuatro esquinas. Podés ajustar el recorte manual o usar la imagen como está.')
         return
       }
-      setDetectedCorners(corners)
-      setMessage('Cuatro esquinas detectadas. Revisá el contorno y aplicá la perspectiva.')
+      setDetectedCorners(detection.corners)
+      setMessage(`Cuatro esquinas detectadas (${Math.round(detection.confidence * 100)}% de confianza). Revisá el contorno y aplicá la perspectiva.`)
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No pude detectar los bordes.')
     }
@@ -1208,6 +1206,26 @@ function App() {
   return (
     <div className={`ada-app ${theme}`}>
       <div className="ada-shell">
+        {isImprovingCapture && (
+          <div
+            className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="capture-progress-title"
+            aria-busy="true"
+          >
+            <div className="ada-panel flex max-w-sm items-center gap-4 p-5 shadow-xl">
+              <span
+                className="h-8 w-8 shrink-0 animate-spin rounded-full border-4 border-[#5B3E96] border-t-transparent"
+                aria-hidden="true"
+              />
+              <div>
+                <h2 id="capture-progress-title" className="font-bold">Mejorando captura</h2>
+                <p className="mt-1 text-sm text-slate-600">Analizando contraste, detectando bordes y corrigiendo perspectiva.</p>
+              </div>
+            </div>
+          </div>
+        )}
         {section === 'inicio' && (
           <main className="px-4 py-6">
             <header className="mb-6">
@@ -1263,51 +1281,20 @@ function App() {
               <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('inicio')}>Atrás</button>
               <h1 className="text-2xl font-bold">Escanear documento</h1>
             </div>
-            {isImprovingCapture && (
-              <div
-                className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="capture-progress-title"
-                aria-busy="true"
-              >
-                <div className="ada-panel flex max-w-sm items-center gap-4 p-5 shadow-xl">
-                  <span
-                    className="h-8 w-8 shrink-0 animate-spin rounded-full border-4 border-[#5B3E96] border-t-transparent"
-                    aria-hidden="true"
-                  />
-                  <div>
-                    <h2 id="capture-progress-title" className="font-bold">Mejorando captura</h2>
-                    <p className="mt-1 text-sm text-slate-600">Detectando bordes y corrigiendo perspectiva.</p>
-                  </div>
-                </div>
-              </div>
-            )}
             <div className="ada-panel overflow-hidden">
-              <div className="relative">
-                <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
-                {liveCorners && liveCorners.length === 4 && (
-                  <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 100 100" aria-hidden="true">
-                    <polygon
-                      points={liveCorners.map((corner) => `${corner.x * 100},${corner.y * 100}`).join(' ')}
-                      fill="rgba(236,231,246,0.12)"
-                      stroke="#ECE7F6"
-                      strokeWidth="1.2"
-                    />
-                  </svg>
-                )}
-              </div>
+              <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
+              <p className="px-3 pt-2 text-sm text-slate-600">La imagen se analizará automáticamente al capturarla o importarla. Si los bordes no son claros, se conservará el original.</p>
               <div className="p-3">
                 <div className="grid grid-cols-2 gap-2">
                   <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera} disabled={isImprovingCapture}>
                     <Camera className="mr-2 inline" size={18} /> {stream ? 'Capturar' : 'Abrir cámara'}
                   </button>
-                  <button type="button" className="ada-secondary min-h-11" onClick={() => fileRef.current?.click()}>
+                  <button type="button" className="ada-secondary min-h-11" onClick={() => fileRef.current?.click()} disabled={isImprovingCapture}>
                     <ImagePlus className="mr-2 inline" size={18} /> Desde galería
                   </button>
                 </div>
                 {stream && <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={stopCamera}>Cerrar cámara</button>}
-                <input ref={fileRef} className="hidden" type="file" accept="image/*" multiple onChange={onFiles} />
+                <input ref={fileRef} className="hidden" type="file" accept="image/*" multiple disabled={isImprovingCapture} onChange={onFiles} />
               </div>
             </div>
             {message && <p className="ada-status mt-4" role="status">{message}</p>}
