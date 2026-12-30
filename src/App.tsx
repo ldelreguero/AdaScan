@@ -9,6 +9,10 @@ import {
 import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
 import { parsePageRange } from './lib/pdfRange'
+import type { Corner as DetectedCorner } from './lib/corners'
+import type { QuadrilateralDetection as DetectedDocument } from './lib/documentDetection'
+import { runImageTask, runImageTaskForBlob } from './lib/imageWorkerClient'
+import { WORKING_MAX_DIMENSION } from './lib/perspective'
 import { validateDocumentFile, validateImageFiles } from './lib/fileValidation'
 
 type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas'
@@ -24,169 +28,22 @@ interface PageItem {
   baseBlob: Blob
 }
 
-interface DetectedCorner { x: number; y: number }
-interface DetectedDocument {
-  corners: DetectedCorner[]
-  confidence: number
-}
-interface CvWorkerResponse {
-  ok: boolean
-  detection?: DetectedDocument | null
-  blob?: Blob
-  error?: string
-}
-
-const MIN_AUTO_CORRECTION_CONFIDENCE = 0.35
-
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
-function createCvWorker(): Worker {
-  return new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
-}
-
 async function detectCornersFromBlob(blob: Blob): Promise<DetectedDocument | null> {
-  const bitmap = await createBitmapFromBlob(blob)
-  const worker = createCvWorker()
-  const isMobile = navigator.maxTouchPoints > 0 || window.matchMedia('(max-width: 767px)').matches
-  const maxDimension = isMobile ? 480 : 720
-  return await new Promise((resolve, reject) => {
-    let settled = false
-    const timeout = window.setTimeout(() => fail(new Error('La detección de bordes tardó demasiado.')), 20000)
-    const finish = () => {
-      settled = true
-      window.clearTimeout(timeout)
-      worker.terminate()
-    }
-    const fail = (error: Error) => {
-      if (settled) return
-      finish()
-      reject(error)
-    }
-
-    worker.onmessage = (event: MessageEvent<CvWorkerResponse>) => {
-      if (settled) return
-      if (!event.data.ok) {
-        fail(new Error(event.data.error ?? 'No se pudieron detectar los bordes.'))
-        return
-      }
-      finish()
-      resolve(event.data.detection ?? null)
-    }
-    worker.onerror = () => fail(new Error('No se pudo iniciar el detector de esquinas.'))
-    try {
-      worker.postMessage({ type: 'detect', bitmap, maxDimension }, [bitmap])
-    } catch (error) {
-      fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen al detector.'))
-    }
-  })
+  return (await runImageTask(blob, { type: 'detect' })).detection ?? null
 }
 
-async function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Promise<Blob> {
-  const bitmap = await createBitmapFromBlob(blob)
-  const worker = createCvWorker()
-  const isMobile = navigator.maxTouchPoints > 0 || window.matchMedia('(max-width: 767px)').matches
-  const maxDimension = isMobile ? 1600 : 2400
-  return await new Promise((resolve, reject) => {
-    let settled = false
-    const timeout = window.setTimeout(() => fail(new Error('La corrección de perspectiva tardó demasiado.')), 20000)
-    const finish = () => {
-      settled = true
-      window.clearTimeout(timeout)
-      worker.terminate()
-    }
-    const fail = (error: Error) => {
-      if (settled) return
-      finish()
-      reject(error)
-    }
-
-    worker.onmessage = (event: MessageEvent<CvWorkerResponse>) => {
-      if (settled) return
-      if (!event.data.ok || !event.data.blob) {
-        fail(new Error(event.data.error ?? 'No se pudo corregir la perspectiva.'))
-        return
-      }
-      finish()
-      resolve(event.data.blob)
-    }
-    worker.onerror = () => fail(new Error('No se pudo iniciar la corrección de perspectiva.'))
-    try {
-      worker.postMessage({ type: 'warp', bitmap, corners, maxDimension }, [bitmap])
-    } catch (error) {
-      fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen para corregir.'))
-    }
-  })
+function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Promise<Blob> {
+  return runImageTaskForBlob(blob, { type: 'warp', corners })
 }
 
-async function enhanceImageWithoutPerspective(blob: Blob): Promise<Blob> {
-  const bitmap = await createBitmapFromBlob(blob)
-  const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
-  return await new Promise((resolve, reject) => {
-    let settled = false
-    const timeout = window.setTimeout(() => fail(new Error('La mejora automática tardó demasiado.')), 20000)
-    const finish = () => {
-      settled = true
-      window.clearTimeout(timeout)
-      worker.terminate()
-    }
-    const fail = (error: Error) => {
-      if (settled) return
-      finish()
-      reject(error)
-    }
-
-    worker.onmessage = (event: MessageEvent<CvWorkerResponse>) => {
-      if (settled) return
-      if (!event.data.ok || !event.data.blob) {
-        fail(new Error(event.data.error ?? 'No se pudo mejorar la imagen.'))
-        return
-      }
-      finish()
-      resolve(event.data.blob)
-    }
-    worker.onerror = () => fail(new Error('No se pudo iniciar la mejora automática.'))
-    try {
-      worker.postMessage({ type: 'filter', bitmap, filter: 'Auto' }, [bitmap])
-    } catch (error) {
-      fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen para mejorar.'))
-    }
-  })
-}
-
-async function improveImageAutomatically(blob: Blob): Promise<{
-  blob: Blob
-  corrected: boolean
-  note?: string
-}> {
-  let detection: DetectedDocument | null
-  try {
-    detection = await detectCornersFromBlob(blob)
-  } catch (error) {
-    return {
-      blob: await enhanceImageWithoutPerspective(blob),
-      corrected: false,
-      note: error instanceof Error ? error.message : 'Falló la detección de bordes.',
-    }
-  }
-
-  if (!detection || detection.confidence < MIN_AUTO_CORRECTION_CONFIDENCE) {
-    return { blob: await enhanceImageWithoutPerspective(blob), corrected: false }
-  }
-
-  try {
-    return {
-      blob: await correctPerspectiveBlob(blob, detection.corners),
-      corrected: true,
-    }
-  } catch (error) {
-    return {
-      blob: await enhanceImageWithoutPerspective(blob),
-      corrected: false,
-      note: error instanceof Error ? error.message : 'Falló la corrección de perspectiva.',
-    }
-  }
+async function improveImageAutomatically(blob: Blob): Promise<{ blob: Blob; corrected: boolean; note?: string }> {
+  const result = await runImageTask(blob, { type: 'auto' })
+  if (!result.blob) throw new Error('No se pudo procesar la imagen.')
+  return { blob: result.blob, corrected: Boolean(result.corrected) }
 }
 
 function downloadBlobDirectly(blob: Blob, filename: string) {
@@ -288,6 +145,7 @@ function App() {
   const [filter, setFilter] = useState<FilterName>('Auto')
   const [message, setMessage] = useState('')
   const [isImprovingCapture, setIsImprovingCapture] = useState(false)
+  const [processingStep, setProcessingStep] = useState('')
   const [ocrStatus, setOcrStatus] = useState('')
   const [isDragOver, setIsDragOver] = useState(false)
   const [filename, setFilename] = useState(`documento-${new Date().toISOString().slice(0, 10)}.pdf`)
@@ -445,7 +303,7 @@ function App() {
       }
       if (!video.videoWidth || !video.videoHeight) throw new Error('La cámara no entregó una imagen válida.')
       const canvas = document.createElement('canvas')
-      const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight))
+      const scale = Math.min(1, WORKING_MAX_DIMENSION / Math.max(video.videoWidth, video.videoHeight))
       canvas.width = Math.round(video.videoWidth * scale)
       canvas.height = Math.round(video.videoHeight * scale)
       const context = canvas.getContext('2d')
@@ -503,7 +361,8 @@ function App() {
     let skippedCount = 0
     let firstError = ''
     try {
-      for (const original of images) {
+      for (const [index, original] of images.entries()) {
+        if (images.length > 1) setProcessingStep(`Imagen ${index + 1} de ${images.length}`)
         try {
           const result = await improveImageAutomatically(original)
           processed.push(result.blob)
@@ -520,6 +379,7 @@ function App() {
       const summary = `Análisis automático finalizado: ${correctedCount} con perspectiva corregida; ${fallbackCount} con mejora automática sin conservar el original; ${skippedCount} omitida${skippedCount === 1 ? '' : 's'} por error.`
       setMessage(firstError ? `${summary} ${firstError}` : summary)
     } finally {
+      setProcessingStep('')
       setIsImprovingCapture(false)
     }
   }
@@ -629,16 +489,7 @@ function App() {
     if (!pages.length) return
     setMessage(`Aplicando filtro ${filter.toLowerCase()}.`)
     const updated = await Promise.all(pages.map(async (page) => {
-      const bitmap = await createBitmapFromBlob(page.blob)
-      const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
-          worker.terminate()
-          if (event.data.ok && event.data.blob) resolve(event.data.blob)
-          else reject(new Error(event.data.error ?? 'No se pudo aplicar el filtro'))
-        }
-        worker.postMessage({ type: 'filter', bitmap, filter }, [bitmap])
-      })
+      const blob = await runImageTaskForBlob(page.blob, { type: 'filter', filter })
       return { ...page, blob, url: URL.createObjectURL(blob), ocrText: '' }
     }))
     setPages(updated)
@@ -649,23 +500,7 @@ function App() {
     if (!pages.length) return
     setMessage('Aplicando ajustes.')
     const updated = await Promise.all(pages.map(async (page) => {
-      const bitmap = await createBitmapFromBlob(page.blob)
-      const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
-          worker.terminate()
-          if (event.data.ok && event.data.blob) resolve(event.data.blob)
-          else reject(new Error(event.data.error ?? 'No se pudo ajustar'))
-        }
-        worker.postMessage({
-          type: 'adjust',
-          bitmap,
-          brightness,
-          contrast,
-          saturation,
-          sharpness,
-        }, [bitmap])
-      })
+      const blob = await runImageTaskForBlob(page.blob, { type: 'adjust', brightness, contrast, saturation, sharpness })
       return { ...page, blob, url: URL.createObjectURL(blob), ocrText: '' }
     }))
     setPages(updated)
@@ -1276,7 +1111,7 @@ function App() {
                 aria-hidden="true"
               />
               <div>
-                <h2 id="capture-progress-title" className="font-bold">Mejorando captura</h2>
+                <h2 id="capture-progress-title" className="font-bold">{processingStep || 'Mejorando captura'}</h2>
                 <p className="mt-1 text-sm text-slate-600">Analizando contraste, detectando bordes y corrigiendo perspectiva.</p>
               </div>
             </div>

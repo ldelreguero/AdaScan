@@ -1,252 +1,574 @@
 import { orderQuadrilateral, type Corner } from './corners'
-
-interface HoughLine {
-  angle: number
-  rho: number
-  votes: number
-}
-
-interface LinePair {
-  first: HoughLine
-  second: HoughLine
-  angle: number
-}
+import {
+  CHROMA_WEIGHT, createGradientMap, percentile, removeText, toDocumentChannels,
+  type DocumentChannels, type GradientMap,
+} from './adaptiveEdges'
 
 export interface QuadrilateralDetection {
   corners: Corner[]
   confidence: number
 }
 
-function lineAngleDifference(left: number, right: number): number {
-  const difference = Math.abs(left - right)
+interface Line { nx: number; ny: number; rho: number }
+interface ScoredLine extends Line { angle: number; votes: number }
+interface SideEvidence { support: number; contrast: number; fit: number }
+interface Candidate { corners: Corner[]; confidence: number; score: number; area: number }
+
+const DEG = Math.PI / 180
+const MIN_AREA = 0.12
+const MAX_AREA = 0.97
+const MAX_ANGLE_DEVIATION = 35 * DEG
+const MAX_OPPOSITE_ANGLE = 32 * DEG
+const MAX_OPPOSITE_RATIO = 1.8
+const MAX_ASPECT = 4
+const MIN_SIDE_CONTRAST = 7
+const MIN_SIDE_SUPPORT = 0.6
+const MIN_MEAN_SUPPORT = 0.78
+const MIN_CONFIDENCE = 0.8
+
+export const DETECTION_MAX_DIMENSION = 400
+
+const distance = (a: Corner, b: Corner) => Math.hypot(a.x - b.x, a.y - b.y)
+const clamp01 = (value: number) => Math.max(0, Math.min(1, value))
+
+function angleBetween(a: number, b: number): number {
+  const difference = Math.abs(a - b) % Math.PI
   return Math.min(difference, Math.PI - difference)
 }
 
-function alignLine(line: HoughLine, angle: number): HoughLine {
-  let aligned = { ...line }
-  while (aligned.angle - angle > Math.PI / 2) {
-    aligned = { ...aligned, rho: -aligned.rho, angle: aligned.angle - Math.PI }
+export function polygonArea(points: Corner[]): number {
+  let sum = 0
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index]
+    const b = points[(index + 1) % points.length]
+    sum += a.x * b.y - b.x * a.y
   }
-  while (aligned.angle - angle < -Math.PI / 2) {
-    aligned = { ...aligned, rho: -aligned.rho, angle: aligned.angle + Math.PI }
-  }
-  return aligned
+  return Math.abs(sum) / 2
 }
 
-function intersect(left: HoughLine, right: HoughLine): Corner | null {
-  const leftX = Math.cos(left.angle)
-  const leftY = Math.sin(left.angle)
-  const rightX = Math.cos(right.angle)
-  const rightY = Math.sin(right.angle)
-  const determinant = leftX * rightY - rightX * leftY
-  if (Math.abs(determinant) < 0.2) return null
-  return {
-    x: (left.rho * rightY - right.rho * leftY) / determinant,
-    y: (right.rho * leftX - left.rho * rightX) / determinant,
+function cross(o: Corner, a: Corner, b: Corner): number {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+function lineThrough(a: Corner, b: Corner): Line {
+  const length = distance(a, b) || 1
+  const nx = -(b.y - a.y) / length
+  const ny = (b.x - a.x) / length
+  return { nx, ny, rho: nx * a.x + ny * a.y }
+}
+
+function intersect(a: Line, b: Line): Corner | null {
+  const determinant = a.nx * b.ny - b.nx * a.ny
+  if (Math.abs(determinant) < 0.3) return null
+  return { x: (a.rho * b.ny - b.rho * a.ny) / determinant, y: (b.rho * a.nx - a.rho * b.nx) / determinant }
+}
+
+function quadFromLines(lines: Line[]): Corner[] | null {
+  const corners: Corner[] = []
+  for (let index = 0; index < 4; index += 1) {
+    const point = intersect(lines[(index + 3) % 4], lines[index])
+    if (!point) return null
+    corners.push(point)
   }
+  return orderQuadrilateral(corners)
 }
 
-function areaOf(corners: Corner[]): number {
-  return Math.abs(corners.reduce((sum, point, index) => {
-    const next = corners[(index + 1) % corners.length]
-    return sum + point.x * next.y - next.x * point.y
-  }, 0)) / 2
-}
-
-function isConvex(corners: Corner[]): boolean {
-  let sign = 0
-  for (let index = 0; index < corners.length; index += 1) {
+/** Devuelve el área relativa si la figura puede ser una hoja fotografiada, o 0 si no. */
+export function plausibleQuadArea(corners: Corner[], width: number, height: number): number {
+  const marginX = width * 0.015
+  const marginY = height * 0.015
+  for (const point of corners) {
+    if (point.x < -marginX || point.x > width + marginX || point.y < -marginY || point.y > height + marginY) return 0
+  }
+  const sides: number[] = []
+  const directions: number[] = []
+  for (let index = 0; index < 4; index += 1) {
+    const previous = corners[(index + 3) % 4]
     const current = corners[index]
-    const next = corners[(index + 1) % corners.length]
-    const after = corners[(index + 2) % corners.length]
-    const cross = (next.x - current.x) * (after.y - next.y) - (next.y - current.y) * (after.x - next.x)
-    if (Math.abs(cross) < 1) return false
-    const nextSign = Math.sign(cross)
-    if (sign && nextSign !== sign) return false
-    sign = nextSign
+    const next = corners[(index + 1) % 4]
+    if (cross(previous, current, next) <= 0) return 0
+    const ax = previous.x - current.x, ay = previous.y - current.y
+    const bx = next.x - current.x, by = next.y - current.y
+    const la = Math.hypot(ax, ay), lb = Math.hypot(bx, by)
+    const angle = Math.acos(Math.max(-1, Math.min(1, (ax * bx + ay * by) / (la * lb))))
+    if (Math.abs(angle - Math.PI / 2) > MAX_ANGLE_DEVIATION) return 0
+    sides.push(lb)
+    directions.push(Math.atan2(by, bx))
+  }
+  for (const index of [0, 1]) {
+    const a = sides[index], b = sides[index + 2]
+    if (Math.max(a, b) / Math.min(a, b) > MAX_OPPOSITE_RATIO) return 0
+    if (angleBetween(directions[index], directions[index + 2]) > MAX_OPPOSITE_ANGLE) return 0
+  }
+  const aspect = (sides[0] + sides[2]) / (sides[1] + sides[3])
+  if (aspect > MAX_ASPECT || aspect < 1 / MAX_ASPECT) return 0
+  const area = polygonArea(corners) / (width * height)
+  return area < MIN_AREA || area > MAX_AREA ? 0 : area
+}
+
+// ---------- Candidatos por segmentación ----------
+
+function otsu(values: Float32Array, low: number, high: number): number {
+  const histogram = new Float64Array(128)
+  const scale = 127 / Math.max(1e-6, high - low)
+  for (let index = 0; index < values.length; index += 1) {
+    histogram[Math.max(0, Math.min(127, Math.round((values[index] - low) * scale)))] += 1
+  }
+  let total = 0
+  for (let bin = 0; bin < 128; bin += 1) total += bin * histogram[bin]
+  let weight = 0, sum = 0, best = -1, threshold = 64
+  for (let bin = 0; bin < 128; bin += 1) {
+    weight += histogram[bin]
+    sum += bin * histogram[bin]
+    const rest = values.length - weight
+    if (!weight || !rest) continue
+    const difference = sum / weight - (total - sum) / rest
+    const between = weight * rest * difference * difference
+    if (between > best) {
+      best = between
+      threshold = bin
+    }
+  }
+  return low + threshold / scale
+}
+
+function convexHull(points: Corner[]): Corner[] {
+  const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y)
+  const build = (list: Corner[]) => {
+    const hull: Corner[] = []
+    for (const point of list) {
+      while (hull.length >= 2 && cross(hull[hull.length - 2], hull[hull.length - 1], point) <= 0) hull.pop()
+      hull.push(point)
+    }
+    hull.pop()
+    return hull
+  }
+  return [...build(sorted), ...build(sorted.reverse())]
+}
+
+/** Reduce un polígono convexo a cuatro lados eliminando el lado que menos área agrega. */
+function reduceToQuad(polygon: Corner[]): Corner[] | null {
+  let points = polygon
+  while (points.length > 4) {
+    let bestIndex = -1
+    let bestCost = Infinity
+    let bestPoint: Corner | null = null
+    const count = points.length
+    for (let index = 0; index < count; index += 1) {
+      const a = points[(index + count - 1) % count], b = points[index]
+      const c = points[(index + 1) % count], d = points[(index + 2) % count]
+      const first = lineThrough(a, b), second = lineThrough(c, d)
+      const determinant = first.nx * second.ny - second.nx * first.ny
+      if (Math.abs(determinant) < 0.05) continue
+      const point = {
+        x: (first.rho * second.ny - second.rho * first.ny) / determinant,
+        y: (second.rho * first.nx - first.rho * second.nx) / determinant,
+      }
+      if ((point.x - b.x) * (b.x - a.x) + (point.y - b.y) * (b.y - a.y) < 0) continue
+      const cost = Math.abs(cross(b, point, c))
+      if (cost < bestCost) {
+        bestCost = cost
+        bestIndex = index
+        bestPoint = point
+      }
+    }
+    if (!bestPoint) return null
+    const next = (bestIndex + 1) % count
+    points = points.flatMap((point, index) => index === bestIndex ? [bestPoint!] : index === next ? [] : [point])
+  }
+  return points.length === 4 ? orderQuadrilateral(points) : null
+}
+
+function simplify(points: Corner[], tolerance: number): Corner[] {
+  if (points.length < 3) return points
+  const first = points[0], last = points[points.length - 1]
+  const length = distance(first, last) || 1
+  let farthest = 0, index = 0
+  for (let i = 1; i < points.length - 1; i += 1) {
+    const d = Math.abs(cross(first, last, points[i])) / length
+    if (d > farthest) { farthest = d; index = i }
+  }
+  if (farthest <= tolerance) return [first, last]
+  return [...simplify(points.slice(0, index + 1), tolerance).slice(0, -1), ...simplify(points.slice(index), tolerance)]
+}
+
+function quadsFromMask(mask: Uint8Array, width: number, height: number): Corner[][] {
+  const result: Corner[][] = []
+  const stack = new Int32Array(mask.length)
+  const visited = new Uint8Array(mask.length)
+  const left = new Int32Array(height), right = new Int32Array(height)
+  for (let seed = 0; seed < mask.length; seed += 1) {
+    if (!mask[seed] || visited[seed]) continue
+    left.fill(width)
+    right.fill(-1)
+    let top = 0, count = 0
+    stack[top++] = seed
+    visited[seed] = 1
+    while (top) {
+      const index = stack[--top]
+      const x = index % width, y = (index - x) / width
+      count += 1
+      if (x < left[y]) left[y] = x
+      if (x > right[y]) right[y] = x
+      if (x > 0 && mask[index - 1] && !visited[index - 1]) { visited[index - 1] = 1; stack[top++] = index - 1 }
+      if (x < width - 1 && mask[index + 1] && !visited[index + 1]) { visited[index + 1] = 1; stack[top++] = index + 1 }
+      if (y > 0 && mask[index - width] && !visited[index - width]) { visited[index - width] = 1; stack[top++] = index - width }
+      if (y < height - 1 && mask[index + width] && !visited[index + width]) { visited[index + width] = 1; stack[top++] = index + width }
+    }
+    if (count < mask.length * MIN_AREA * 0.7 || count > mask.length * MAX_AREA) continue
+    const boundary: Corner[] = []
+    for (let y = 0; y < height; y += 1) {
+      if (right[y] >= 0) boundary.push({ x: left[y], y }, { x: right[y], y })
+    }
+    const hull = convexHull(boundary)
+    if (hull.length < 4 || count < polygonArea(hull) * 0.75) continue
+    let far = 0
+    hull.forEach((point, index) => { if (distance(point, hull[0]) > distance(hull[far], hull[0])) far = index })
+    const tolerance = Math.max(width, height) * 0.01
+    const simplified = [
+      ...simplify(hull.slice(0, far + 1), tolerance).slice(0, -1),
+      ...simplify([...hull.slice(far), hull[0]], tolerance).slice(0, -1),
+    ]
+    const quad = reduceToQuad(simplified)
+    if (quad) result.push(quad)
+  }
+  return result
+}
+
+function median(values: number[]): number {
+  if (!values.length) return 0
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[sorted.length >> 1]
+}
+
+function segmentationQuads(channels: DocumentChannels): Corner[][] {
+  // La segmentación solo propone figuras aproximadas, así que trabaja a media resolución.
+  const factor = Math.max(channels.width, channels.height) > 240 ? 2 : 1
+  const width = Math.floor(channels.width / factor), height = Math.floor(channels.height / factor)
+  const shrink = (plane: Float32Array) => {
+    const output = new Float32Array(width * height)
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) output[y * width + x] = plane[y * factor * channels.width + x * factor]
+    }
+    return output
+  }
+  const luma = shrink(channels.luma), redGreen = shrink(channels.redGreen), yellowBlue = shrink(channels.yellowBlue)
+  const size = luma.length
+  const paper = new Float32Array(size)
+  for (let i = 0; i < size; i += 1) paper[i] = luma[i] - 2 * Math.hypot(redGreen[i], yellowBlue[i])
+
+  const border: number[] = []
+  const band = Math.max(2, Math.round(Math.min(width, height) * 0.04))
+  for (let y = 0; y < height; y += 2) {
+    for (let x = 0; x < width; x += 2) {
+      if (x < band || y < band || x >= width - band || y >= height - band) border.push(y * width + x)
+    }
+  }
+  const bl = median(border.map((i) => luma[i]))
+  const ba = median(border.map((i) => redGreen[i]))
+  const bb = median(border.map((i) => yellowBlue[i]))
+  const fromBackground = new Float32Array(size)
+  for (let i = 0; i < size; i += 1) {
+    fromBackground[i] = Math.hypot(luma[i] - bl, (redGreen[i] - ba) * CHROMA_WEIGHT, (yellowBlue[i] - bb) * CHROMA_WEIGHT)
+  }
+
+  const quads: Corner[][] = []
+  for (const plane of [luma, paper, fromBackground]) {
+    const low = percentile(plane, 0.02), high = percentile(plane, 0.98)
+    if (high - low < MIN_SIDE_CONTRAST * 1.5) continue
+    const base = otsu(plane, low, high)
+    const spread = (high - low) * 0.15
+    for (const threshold of [base - spread, base, base + spread]) {
+      const mask = new Uint8Array(size)
+      for (let i = 0; i < size; i += 1) mask[i] = plane[i] > threshold ? 1 : 0
+      quads.push(...quadsFromMask(mask, width, height))
+    }
+  }
+  return quads.map((quad) => quad.map((p) => ({ x: p.x * factor, y: p.y * factor })))
+}
+
+// ---------- Candidatos por líneas con dirección ----------
+
+function findLines(gradient: GradientMap, width: number, height: number): ScoredLine[] {
+  const thetaCount = 180
+  const radius = Math.ceil(Math.hypot(width, height) / 2) + 2
+  const rhoCount = radius * 2 + 1
+  const accumulator = new Float32Array(thetaCount * rhoCount)
+  const cos = Float32Array.from({ length: thetaCount }, (_, t) => Math.cos(t * DEG))
+  const sin = Float32Array.from({ length: thetaCount }, (_, t) => Math.sin(t * DEG))
+  const cx = width / 2, cy = height / 2
+  for (let y = 2; y < height - 2; y += 1) {
+    for (let x = 2; x < width - 2; x += 1) {
+      const index = y * width + x
+      if (!gradient.edges[index]) continue
+      const center = Math.round(gradient.angle[index] / DEG)
+      const weight = Math.min(1, 0.4 + gradient.magnitude[index] / (gradient.threshold * 6))
+      for (let offset = -6; offset <= 6; offset += 1) {
+        const t = (((center + offset) % thetaCount) + thetaCount) % thetaCount
+        const rho = Math.round((x - cx) * cos[t] + (y - cy) * sin[t]) + radius
+        accumulator[t * rhoCount + rho] += weight
+      }
+    }
+  }
+  const minimum = Math.min(width, height) * 0.1
+  const peaks: Array<{ t: number; rho: number; votes: number }> = []
+  for (let t = 0; t < thetaCount; t += 1) {
+    for (let r = 2; r < rhoCount - 2; r += 1) {
+      const i = t * rhoCount + r
+      const votes = accumulator[i] + 0.5 * (accumulator[i - 1] + accumulator[i + 1])
+      if (votes >= minimum && accumulator[i] >= accumulator[i - 1] && accumulator[i] >= accumulator[i + 1]) {
+        peaks.push({ t, rho: r - radius, votes })
+      }
+    }
+  }
+  peaks.sort((a, b) => b.votes - a.votes)
+  const kept: typeof peaks = []
+  const separation = Math.max(width, height) * 0.025
+  for (const peak of peaks) {
+    const duplicate = kept.some((other) => {
+      if (angleBetween(other.t * DEG, peak.t * DEG) > 8 * DEG) return false
+      const flipped = Math.abs(other.t - peak.t) > 90
+      return Math.abs(other.rho - (flipped ? -peak.rho : peak.rho)) < separation
+    })
+    if (!duplicate) kept.push(peak)
+    if (kept.length === 20) break
+  }
+  return kept.map(({ t, rho, votes }) => ({
+    nx: cos[t], ny: sin[t], rho: rho + cos[t] * cx + sin[t] * cy, angle: t * DEG, votes,
+  }))
+}
+
+function lineQuads(gradient: GradientMap, width: number, height: number): Corner[][] {
+  const lines = findLines(gradient, width, height)
+  const pairs: Array<[ScoredLine, ScoredLine]> = []
+  const minGap = Math.min(width, height) * 0.18
+  for (let i = 0; i < lines.length; i += 1) {
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const a = lines[i], b = lines[j]
+      if (angleBetween(a.angle, b.angle) > MAX_OPPOSITE_ANGLE) continue
+      const cx = width / 2, cy = height / 2
+      const da = a.rho - a.nx * cx - a.ny * cy
+      const sign = a.nx * b.nx + a.ny * b.ny < 0 ? -1 : 1
+      const db = sign * (b.rho - b.nx * cx - b.ny * cy)
+      if (Math.abs(da - db) >= minGap) pairs.push([a, b])
+    }
+  }
+  const limited = pairs.slice(0, 45)
+  const quads: Corner[][] = []
+  for (let i = 0; i < limited.length; i += 1) {
+    for (let j = i + 1; j < limited.length; j += 1) {
+      const [a, b] = limited[i], [c, d] = limited[j]
+      if (angleBetween(a.angle, c.angle) < 55 * DEG) continue
+      const quad = quadFromLines([a, c, b, d])
+      if (quad) quads.push(quad)
+    }
+  }
+  return quads
+}
+
+// ---------- Validación de cada lado ----------
+
+function pixelIndex(x: number, y: number, width: number, height: number): number {
+  const px = Math.round(x), py = Math.round(y)
+  return px < 0 || py < 0 || px >= width || py >= height ? -1 : py * width + px
+}
+
+function measureSide(a: Corner, b: Corner, channels: DocumentChannels, gradient: GradientMap): SideEvidence {
+  const { width, height, luma, redGreen, yellowBlue } = channels
+  const length = distance(a, b)
+  const dx = (b.x - a.x) / length, dy = (b.y - a.y) / length
+  // Con orden horario en pantalla, la normal (-dy, dx) apunta hacia adentro.
+  const nx = -dy, ny = dx
+  const offset = Math.max(3, Math.max(width, height) * 0.012)
+  const samples = 48
+  const diffs: number[][] = []
+  let located = 0
+  let fit = 0
+  for (let s = 0; s < samples; s += 1) {
+    const t = (0.06 + 0.88 * (s / (samples - 1))) * length
+    const x = a.x + dx * t, y = a.y + dy * t
+    const inner = pixelIndex(x + nx * offset, y + ny * offset, width, height)
+    const outer = pixelIndex(x - nx * offset, y - ny * offset, width, height)
+    if (inner < 0 || outer < 0) continue
+    const inner2 = pixelIndex(x + nx * offset * 1.8, y + ny * offset * 1.8, width, height)
+    const outer2 = pixelIndex(x - nx * offset * 1.8, y - ny * offset * 1.8, width, height)
+    const i2 = inner2 < 0 ? inner : inner2, o2 = outer2 < 0 ? outer : outer2
+    const diff = [
+      (luma[inner] + luma[i2] - luma[outer] - luma[o2]) / 2,
+      (redGreen[inner] + redGreen[i2] - redGreen[outer] - redGreen[o2]) / 2 * CHROMA_WEIGHT,
+      (yellowBlue[inner] + yellowBlue[i2] - yellowBlue[outer] - yellowBlue[o2]) / 2 * CHROMA_WEIGHT,
+    ]
+    const magnitude = Math.hypot(diff[0], diff[1], diff[2])
+    // El cambio debe concentrarse en el borde; un degradado suave no cuenta.
+    const inner3 = pixelIndex(x + nx * offset * 3.5, y + ny * offset * 3.5, width, height)
+    const drift = inner3 < 0 ? 0 : Math.hypot(
+      luma[inner3] - luma[i2], (redGreen[inner3] - redGreen[i2]) * CHROMA_WEIGHT, (yellowBlue[inner3] - yellowBlue[i2]) * CHROMA_WEIGHT,
+    )
+    let peak = 0
+    for (let k = -2; k <= 2; k += 1) {
+      const index = pixelIndex(x + nx * k, y + ny * k, width, height)
+      if (index < 0) continue
+      const alignment = Math.abs(Math.cos(gradient.angle[index]) * nx + Math.sin(gradient.angle[index]) * ny)
+      if (alignment > 0.85) peak = Math.max(peak, gradient.magnitude[index])
+    }
+    if (peak >= Math.max(1.5, gradient.threshold * 0.6)) {
+      located += 1
+      fit += gradient.magnitude[pixelIndex(x, y, width, height)] / peak
+    }
+    if (magnitude >= MIN_SIDE_CONTRAST && drift < magnitude * 0.8 && peak >= Math.max(1.5, gradient.threshold * 0.6)) {
+      diffs.push([...diff, magnitude])
+    }
+  }
+  if (!diffs.length) return { support: 0, contrast: 0, fit: 0 }
+  const reference = [0, 1, 2].map((c) => median(diffs.map((d) => d[c])))
+  const referenceLength = Math.hypot(reference[0], reference[1], reference[2]) || 1
+  const consistent = diffs.filter((d) => (d[0] * reference[0] + d[1] * reference[1] + d[2] * reference[2]) / (d[3] * referenceLength) > 0.3).length
+  // Se tolera que parte del fondo cambie de tono, pero no una mayoría incoherente.
+  const support = (consistent + 0.5 * (diffs.length - consistent)) / samples
+  return { support: Math.min(support, located / samples), contrast: median(diffs.map((d) => d[3])), fit: Math.min(1, fit / samples) }
+}
+
+/** Descarte rápido antes de refinar: cada lado necesita algún cambio de tono. */
+function hasRoughContrast(corners: Corner[], channels: DocumentChannels): boolean {
+  const { width, height, luma, redGreen, yellowBlue } = channels
+  const offset = Math.max(width, height) * 0.025
+  for (let index = 0; index < 4; index += 1) {
+    const a = corners[index], b = corners[(index + 1) % 4]
+    const length = distance(a, b)
+    const ox = -(b.y - a.y) / length * offset, oy = (b.x - a.x) / length * offset
+    let hits = 0
+    for (let s = 1; s <= 12; s += 1) {
+      const x = a.x + (b.x - a.x) * s / 13, y = a.y + (b.y - a.y) * s / 13
+      const i = pixelIndex(x + ox, y + oy, width, height), o = pixelIndex(x - ox, y - oy, width, height)
+      if (i >= 0 && o >= 0 && Math.hypot(luma[i] - luma[o], (redGreen[i] - redGreen[o]) * CHROMA_WEIGHT,
+        (yellowBlue[i] - yellowBlue[o]) * CHROMA_WEIGHT) >= MIN_SIDE_CONTRAST * 0.8) hits += 1
+    }
+    if (hits < 5) return false
   }
   return true
 }
 
-function measureBoundarySupport(corners: Corner[], edges: Uint8Array, width: number, height: number): number[] {
-  return corners.map((start, index) => {
-    const end = corners[(index + 1) % corners.length]
-    const dx = end.x - start.x
-    const dy = end.y - start.y
-    const length = Math.hypot(dx, dy)
-    const normalX = -dy / length
-    const normalY = dx / length
-    const samples = Math.max(12, Math.ceil(length / 5))
-    let supported = 0
+function evaluate(corners: Corner[], channels: DocumentChannels, gradient: GradientMap): Candidate | null {
+  const area = plausibleQuadArea(corners, channels.width, channels.height)
+  if (!area) return null
+  const sides: SideEvidence[] = []
+  for (let index = 0; index < 4; index += 1) {
+    const side = measureSide(corners[index], corners[(index + 1) % 4], channels, gradient)
+    if (side.support < MIN_SIDE_SUPPORT) return null
+    sides.push(side)
+  }
+  const mean = sides.reduce((sum, side) => sum + side.support, 0) / 4
+  if (mean < MIN_MEAN_SUPPORT) return null
+  const weakest = Math.min(...sides.map((side) => side.support))
+  const contrast = sides.reduce((sum, side) => sum + clamp01(Math.log(side.contrast / MIN_SIDE_CONTRAST) / Math.log(10)), 0) / 4
+  const confidence = clamp01(0.6 * mean + 0.4 * weakest)
+  if (confidence < MIN_CONFIDENCE) return null
+  const fit = sides.reduce((sum, side) => sum + side.fit, 0) / 4
+  const score = confidence * (0.6 + 0.4 * contrast) * (0.7 + 0.3 * fit) * Math.sqrt(area)
+  return { corners, confidence, score, area }
+}
 
-    for (let sample = 1; sample < samples; sample += 1) {
-      const ratio = sample / samples
-      const x = start.x + dx * ratio
-      const y = start.y + dy * ratio
-      let found = false
-      for (const offset of [-4, -2, 0, 2, 4]) {
-        const px = Math.round(x + normalX * offset)
-        const py = Math.round(y + normalY * offset)
-        if (px >= 0 && px < width && py >= 0 && py < height && edges[py * width + px]) {
-          found = true
-          break
-        }
+function sampleMagnitude(magnitude: Float32Array, x: number, y: number, width: number): number {
+  const x0 = Math.floor(x), y0 = Math.floor(y)
+  const fx = x - x0, fy = y - y0
+  const i = y0 * width + x0
+  return (magnitude[i] * (1 - fx) + magnitude[i + 1] * fx) * (1 - fy)
+    + (magnitude[i + width] * (1 - fx) + magnitude[i + width + 1] * fx) * fy
+}
+
+/** Ajusta cada lado a los máximos de gradiente cercanos. */
+function refine(corners: Corner[], gradient: GradientMap, width: number, height: number, reachRatio = 0.015): Corner[] {
+  const reach = Math.max(2, Math.round(Math.max(width, height) * reachRatio))
+  const lines: Line[] = []
+  for (let index = 0; index < 4; index += 1) {
+    const a = corners[index], b = corners[(index + 1) % 4]
+    const length = distance(a, b)
+    const dx = (b.x - a.x) / length, dy = (b.y - a.y) / length
+    const nx = -dy, ny = dx
+    const points: Array<{ t: number; k: number }> = []
+    for (let t = length * 0.08; t < length * 0.92; t += 3) {
+      let best = 0, bestK = 0, sum = 0, weighted = 0
+      for (let k = -reach; k <= reach; k += 0.5) {
+        const x = a.x + dx * t + nx * k, y = a.y + dy * t + ny * k
+        if (x < 0 || y < 0 || x >= width - 1 || y >= height - 1) continue
+        const i = Math.round(y) * width + Math.round(x)
+        if (Math.abs(Math.cos(gradient.angle[i]) * nx + Math.sin(gradient.angle[i]) * ny) < 0.9) continue
+        const value = sampleMagnitude(gradient.magnitude, x, y, width) * (1 - 0.4 * Math.abs(k) / reach)
+        if (value > best) { best = value; bestK = k }
       }
-      if (found) supported += 1
-    }
-
-    return supported / (samples - 1)
-  })
-}
-
-function strongestLines(edges: Uint8Array, width: number, height: number): HoughLine[] {
-  const thetaCount = 180
-  const diagonal = Math.ceil(Math.hypot(width, height))
-  const rhoCount = diagonal * 2 + 1
-  const accumulator = new Uint32Array(thetaCount * rhoCount)
-  const cosines = new Float32Array(thetaCount)
-  const sines = new Float32Array(thetaCount)
-  for (let theta = 0; theta < thetaCount; theta += 1) {
-    const angle = theta * Math.PI / thetaCount
-    cosines[theta] = Math.cos(angle)
-    sines[theta] = Math.sin(angle)
-  }
-
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
-      if (!edges[y * width + x]) continue
-      for (let theta = 0; theta < thetaCount; theta += 1) {
-        const rho = Math.round(x * cosines[theta] + y * sines[theta]) + diagonal
-        accumulator[theta * rhoCount + rho] += 1
+      if (best < gradient.threshold * 0.6) continue
+      // Centro de masa del pico para ubicar el borde con precisión subpíxel.
+      for (let k = bestK - 2; k <= bestK + 2; k += 0.5) {
+        const x = a.x + dx * t + nx * k, y = a.y + dy * t + ny * k
+        if (x < 0 || y < 0 || x >= width - 1 || y >= height - 1) continue
+        const value = sampleMagnitude(gradient.magnitude, x, y, width) ** 2
+        sum += value
+        weighted += value * k
       }
+      if (sum > 0) points.push({ t, k: weighted / sum })
     }
-  }
-
-  const threshold = Math.max(20, Math.min(width, height) * 0.12)
-  const peaks: HoughLine[] = []
-  for (let theta = 0; theta < thetaCount; theta += 1) {
-    const offset = theta * rhoCount
-    for (let rho = 8; rho < rhoCount - 8; rho += 1) {
-      const votes = accumulator[offset + rho]
-      if (votes < threshold) continue
-      let isPeak = true
-      for (let nearbyTheta = Math.max(0, theta - 3); nearbyTheta <= Math.min(thetaCount - 1, theta + 3) && isPeak; nearbyTheta += 1) {
-        const nearbyOffset = nearbyTheta * rhoCount
-        for (let nearbyRho = rho - 8; nearbyRho <= rho + 8; nearbyRho += 1) {
-          if (accumulator[nearbyOffset + nearbyRho] > votes) {
-            isPeak = false
-            break
-          }
-        }
-      }
-      if (isPeak) peaks.push({ angle: theta * Math.PI / thetaCount, rho: rho - diagonal, votes })
+    let slope = 0, intercept = 0
+    let inliers = points
+    for (let iteration = 0; iteration < 3 && inliers.length >= 8; iteration += 1) {
+      const mt = inliers.reduce((s, p) => s + p.t, 0) / inliers.length
+      const mk = inliers.reduce((s, p) => s + p.k, 0) / inliers.length
+      let num = 0, den = 0
+      for (const p of inliers) { num += (p.t - mt) * (p.k - mk); den += (p.t - mt) ** 2 }
+      slope = den ? num / den : 0
+      intercept = mk - slope * mt
+      inliers = points.filter((p) => Math.abs(p.k - (intercept + slope * p.t)) <= 2.5)
     }
-  }
-
-  peaks.sort((left, right) => right.votes - left.votes)
-  const unique: HoughLine[] = []
-  for (const candidate of peaks) {
-    const duplicate = unique.some((line) => {
-      const angleDifference = lineAngleDifference(line.angle, candidate.angle)
-      const aligned = alignLine(candidate, line.angle)
-      return angleDifference < 0.08 && Math.abs(line.rho - aligned.rho) < 14
-    })
-    if (!duplicate) unique.push(candidate)
-    if (unique.length === 28) break
-  }
-  return unique
-}
-
-function makeLinePair(first: HoughLine, second: HoughLine): LinePair | null {
-  if (lineAngleDifference(first.angle, second.angle) > 0.7) return null
-  const aligned = alignLine(second, first.angle)
-  if (Math.abs(first.rho - aligned.rho) < 20) return null
-  const y = Math.sin(first.angle) + Math.sin(aligned.angle)
-  const x = Math.cos(first.angle) + Math.cos(aligned.angle)
-  const angle = Math.atan2(y, x)
-  return { first, second: aligned, angle: (angle + Math.PI) % Math.PI }
-}
-
-function evaluateQuad(
-  first: LinePair,
-  second: LinePair,
-  edges: Uint8Array,
-  width: number,
-  height: number,
-): QuadrilateralDetection & { score: number } | null {
-  if (lineAngleDifference(first.angle, second.angle) < 0.42) return null
-  const rawCorners = [
-    intersect(first.first, second.first),
-    intersect(first.first, second.second),
-    intersect(first.second, second.first),
-    intersect(first.second, second.second),
-  ]
-  if (rawCorners.some((point) => !point)) return null
-  const intersections = rawCorners.filter((point): point is Corner => point !== null)
-  if (intersections.length !== 4) return null
-  const corners = orderQuadrilateral(intersections)
-  if (!isConvex(corners)) return null
-  if (corners.some((point) => point.x < -width * 0.01 || point.x > width * 1.01
-    || point.y < -height * 0.01 || point.y > height * 1.01)) return null
-  const area = areaOf(corners)
-  const areaRatio = area / (width * height)
-  if (areaRatio < 0.08 || areaRatio > 0.98) return null
-  const minSide = Math.min(width, height) * 0.12
-  for (let index = 0; index < corners.length; index += 1) {
-    const point = corners[index]
-    const next = corners[(index + 1) % corners.length]
-    if (Math.hypot(next.x - point.x, next.y - point.y) < minSide) return null
-  }
-  const sideSupport = measureBoundarySupport(corners, edges, width, height)
-  const meanSupport = sideSupport.reduce((sum, support) => sum + support, 0) / sideSupport.length
-  const weakestSide = Math.min(...sideSupport)
-  const confidence = meanSupport * 0.65 + weakestSide * 0.35
-  if (meanSupport < 0.28 || weakestSide < 0.12) return null
-  const score = (
-    first.first.votes + first.second.votes + second.first.votes + second.second.votes
-  ) * Math.sqrt(areaRatio) * (0.25 + confidence)
-  return { corners, confidence, score }
-}
-
-export function detectQuadrilateralCandidateFromEdges(
-  edges: Uint8Array,
-  width: number,
-  height: number,
-): QuadrilateralDetection | null {
-  if (width < 3 || height < 3 || edges.length !== width * height) return null
-  const lines = strongestLines(edges, width, height)
-  let best: (QuadrilateralDetection & { score: number }) | null = null
-  for (let first = 0; first < lines.length - 3; first += 1) {
-    for (let second = first + 1; second < lines.length - 2; second += 1) {
-      for (let third = second + 1; third < lines.length - 1; third += 1) {
-        for (let fourth = third + 1; fourth < lines.length; fourth += 1) {
-          const a = lines[first]
-          const b = lines[second]
-          const c = lines[third]
-          const d = lines[fourth]
-          const pairings = [
-            [[a, b], [c, d]],
-            [[a, c], [b, d]],
-            [[a, d], [b, c]],
-          ]
-          for (const [firstPair, secondPair] of pairings) {
-            const firstLinePair = makeLinePair(firstPair[0], firstPair[1])
-            const secondLinePair = makeLinePair(secondPair[0], secondPair[1])
-            if (!firstLinePair || !secondLinePair) continue
-            const candidate = evaluateQuad(firstLinePair, secondLinePair, edges, width, height)
-            if (candidate && (!best || candidate.score > best.score)) best = candidate
-          }
-        }
-      }
+    if (inliers.length < 8 || Math.abs(slope) > 0.08) {
+      lines.push(lineThrough(a, b))
+      continue
     }
+    const end = intercept + slope * length
+    lines.push(lineThrough(
+      { x: a.x + nx * intercept, y: a.y + ny * intercept },
+      { x: b.x + nx * end, y: b.y + ny * end },
+    ))
   }
-  return best ? { corners: best.corners, confidence: best.confidence } : null
+  return quadFromLines(lines) ?? corners
 }
 
-export function detectQuadrilateralFromEdges(
-  edges: Uint8Array,
-  width: number,
-  height: number,
-): Corner[] | null {
-  return detectQuadrilateralCandidateFromEdges(edges, width, height)?.corners ?? null
+function contains(outer: Corner[], inner: Corner[], tolerance: number): boolean {
+  return inner.every((point) => outer.every((a, index) => {
+    const b = outer[(index + 1) % 4]
+    return cross(a, b, point) / distance(a, b) >= -tolerance
+  }))
+}
+
+/**
+ * Detecta las cuatro esquinas de un documento en una imagen RGBA reducida.
+ * Devuelve null cuando ninguna figura supera todas las validaciones.
+ */
+export function detectDocument(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number): QuadrilateralDetection | null {
+  if (width < 40 || height < 40 || pixels.length !== width * height * 4) return null
+  const size = Math.max(width, height)
+  const channels = removeText(toDocumentChannels(pixels, width, height), Math.max(2, Math.round(size * 0.012)))
+  const gradient = createGradientMap(channels)
+
+  const seen: Corner[][] = []
+  const candidates: Candidate[] = []
+  const raw = [...segmentationQuads(channels), ...lineQuads(gradient, width, height)]
+  for (const quad of raw) {
+    if (!plausibleQuadArea(quad, width, height) || !hasRoughContrast(quad, channels)) continue
+    if (seen.some((other) => other.every((p, i) => distance(p, quad[i]) < size * 0.01))) continue
+    seen.push(quad)
+    const refined = refine(refine(quad, gradient, width, height), gradient, width, height, 0.008)
+    const candidate = evaluate(refined, channels, gradient)
+    if (candidate) candidates.push(candidate)
+  }
+  if (!candidates.length) return null
+  candidates.sort((a, b) => b.score - a.score)
+  let best = candidates[0]
+  // Un recuadro dentro de la hoja también parece un documento: se prefiere la figura que lo contiene.
+  for (const candidate of candidates) {
+    if (candidate.area > best.area * 1.15 && candidate.confidence >= 0.8
+      && contains(candidate.corners, best.corners, size * 0.03)) best = candidate
+  }
+  return {
+    corners: best.corners.map((p) => ({ x: Math.max(0, Math.min(width - 1, p.x)), y: Math.max(0, Math.min(height - 1, p.y)) })),
+    confidence: best.confidence,
+  }
 }

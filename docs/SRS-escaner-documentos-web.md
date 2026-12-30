@@ -1,6 +1,8 @@
 # Documento de Requerimientos de Software (SRS)
 ## Escáner de Documentos Web — PWA en GitHub Pages
 
+> **Estado de implementación (30/12/2026):** los requisitos ~~tachados~~ no están implementados. Los marcados como *(parcial)* o *(con fallas)* existen en el código con las limitaciones indicadas.
+
 ---
 
 ## 1. Introducción
@@ -32,8 +34,8 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 - Importación de documentos existentes (PDF, DOCX, XLSX)
 - OCR on-device de imágenes y PDFs escaneados
 - Procesamiento 100% client-side (sin backend propio)
-- Herramientas de manipulación de PDF (unir, dividir, extraer, rotar, comprimir)
-- Exportación a PDF, JPG, PNG, TXT, DOCX, XLSX
+- Herramientas de manipulación de PDF (unir, dividir, extraer, rotar, ~~comprimir~~)
+- Exportación a PDF, ~~JPG, PNG, TXT~~, DOCX, ~~XLSX~~
 - Compartir por WhatsApp y otras apps
 - Hosting estático en GitHub Pages
 - Funciona offline tras la primera carga (PWA + Service Worker)
@@ -72,15 +74,15 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 |---|---|---|
 | RF-01 | Acceso a cámara trasera vía `getUserMedia()` con `facingMode: "environment"` | Alta |
 | RF-02 | Vista previa en tiempo real sin un contorno inestable; la detección se ejecuta al capturar o importar | Alta |
-| RF-03 | Detección automática de cuatro bordes con umbral adaptado al contraste; si la confianza es baja, aplicar mejora automática sin guardar una copia original | Alta |
+| RF-03 | Detección automática de cuatro bordes: eliminar el texto con cierre morfológico, separar el papel del fondo por brillo y color, y validar ángulos, proporciones y diferencia de tono en cada lado; si la confianza es baja, aplicar mejora automática sin guardar una copia original | Alta |
 | RF-04 | Captura manual (botón) | Alta |
 | RF-05 | Modo multi-página: agregar N páginas (N ≥ 1) secuencialmente a un mismo documento | Alta |
 | RF-06 | Retirado del alcance | — |
 | RF-07 | Retirado del alcance | — |
 | RF-08 | **Agregar desde galería**: `input type="file" accept="image/*" multiple` → funciona en Android (galería/archivos) y PC (explorador) | Alta |
-| RF-09 | **Drag & drop** de imágenes en PC (zona de drop con `ondragover`/`ondrop`) | Media |
+| RF-09 | **Drag & drop** de imágenes en PC (zona de drop con `ondragover`/`ondrop`) *(parcial: solo en la pantalla de edición)* | Media |
 | RF-10 | Si no hay bordes con contraste/confianza suficiente, aplicar el filtro automático sin guardar una copia original y continuar la importación; informar si una imagen no pudo procesarse | Media |
-| RF-11 | Mostrar miniaturas de las imágenes importadas antes de procesar, con opción de eliminar/reordenar | Alta |
+| RF-11 | ~~Mostrar miniaturas de las imágenes importadas antes de procesar, con opción de eliminar/reordenar~~ | Alta |
 | RF-12 | Permitir mezclar fuentes: páginas de cámara + páginas de galería en el mismo documento | Alta |
 
 ### 4.2 Procesamiento y filtros
@@ -88,7 +90,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | ID | Requisito | Prioridad |
 |---|---|---|
 | RF-13 | Corrección automática de perspectiva (homografía) al capturar o importar imágenes, con remuestreo interpolado | Alta |
-| RF-14 | Filtro "Auto" (detección de tipo de documento + mejor filtro) | Alta |
+| RF-14 | Filtro "Auto" (detección de tipo de documento + mejor filtro) *(parcial: elige entre B/N y Color según la saturación)* | Alta |
 | RF-15 | Filtro "B/N" (binarización adaptativa) | Alta |
 | RF-16 | Filtro "Grayscale" | Alta |
 | RF-17 | Filtro "Color" (mejora de contraste y nitidez) | Alta |
@@ -107,44 +109,44 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RF-25 | Soporte mínimo: **español, inglés, portugués** (modelos `tessdata_fast`) | Alta |
 | RF-26 | Selección de idioma antes del OCR (dropdown) | Alta |
 | RF-27 | Generación de **PDF searchable** (texto invisible bajo la imagen) | Alta |
-| RF-28 | Exportar texto plano (.txt) | Alta |
+| RF-28 | ~~Exportar texto plano (.txt)~~ | Alta |
 | RF-29 | Búsqueda full-text en documentos ya escaneados (índice local) | Media |
-| RF-30 | OCR incremental: re-ejecutar solo páginas modificadas | Media |
+| RF-30 | ~~OCR incremental: re-ejecutar solo páginas modificadas~~ | Media |
 | RF-31 | **Indexación diferida**: al iniciar la app, procesar documentos pendientes de OCR sin bloquear la UI | Media |
 
 ### 4.4 Edición y anotaciones
 
 | ID | Requisito | Prioridad |
 |---|---|---|
-| RF-32 | Anotaciones: texto libre, flechas, rectángulos, círculos | Media |
-| RF-33 | Firma electrónica (canvas de dibujo → incrustar en PDF) | Media |
-| RF-34 | Marca de agua (texto + fecha, configurable en posición/opacity) | Media |
-| RF-35 | Incrustar timestamp + GPS en metadatos del PDF | Baja |
-| RF-36 | Borrado de objetos no deseados (inpainting básico con OpenCV.js) | Baja |
+| RF-32 | ~~Anotaciones: texto libre, flechas, rectángulos, círculos~~ | Media |
+| RF-33 | ~~Firma electrónica (canvas de dibujo → incrustar en PDF)~~ | Media |
+| RF-34 | ~~Marca de agua (texto + fecha, configurable en posición/opacity)~~ | Media |
+| RF-35 | ~~Incrustar timestamp + GPS en metadatos del PDF~~ | Baja |
+| RF-36 | ~~Borrado de objetos no deseados (inpainting básico con OpenCV.js)~~ | Baja |
 
 ### 4.5 Importación de documentos existentes
 
 | ID | Requisito | Prioridad |
 |---|---|---|
-| RF-37 | Aceptar `.pdf` → extraer texto por página con `pdfjs-dist` 6.x | Media |
+| RF-37 | Aceptar `.pdf` → extraer texto por página con `pdfjs-dist` 6.x *(con fallas: falta configurar el worker de pdf.js)* | Media |
 | RF-38 | Aceptar `.docx` → extraer texto con `mammoth` 1.13+ | Media |
 | RF-39 | Aceptar `.xlsx` / `.xls` → extraer tablas con SheetJS 0.20+ | Baja |
 | RF-40 | Dispatch por **extensión de nombre**, no por `content_type` | Media |
-| RF-41 | Si el documento importado es una imagen escaneada (PDF sin capa de texto), ofrecer re-OCR | Alta |
+| RF-41 | Si el documento importado es una imagen escaneada (PDF sin capa de texto), ofrecer re-OCR *(con fallas: depende de RF-37)* | Alta |
 
 ### 4.6 Exportación
 
 | ID | Requisito | Prioridad |
 |---|---|---|
 | RF-42 | Exportar a **PDF** (con o sin capa de texto OCR) | Alta |
-| RF-43 | Exportar a **JPG / PNG** (por página o todo el documento) | Alta |
-| RF-44 | Exportar a **TXT** (texto OCR) | Alta |
-| RF-45 | Exportar a **DOCX** con contenido de los escaneos, **respetando el formato lo más posible** (párrafos, negritas, tamaños relativos) | Media |
+| RF-43 | ~~Exportar a **JPG / PNG** (por página o todo el documento)~~ | Alta |
+| RF-44 | ~~Exportar a **TXT** (texto OCR)~~ | Alta |
+| RF-45 | Exportar a **DOCX** con contenido de los escaneos, **respetando el formato lo más posible** (párrafos, negritas, tamaños relativos) *(parcial: texto OCR sin formato)* | Media |
 | RF-46 | Si el documento es imagen escaneada (sin texto): el DOCX contiene el texto OCR (sin formato) | Media |
-| RF-47 | Incluir imágenes originales como anexos al final del DOCX (opcional) | Baja |
-| RF-48 | Exportar a **XLSX** (extracción tabular básica) | Baja |
-| RF-49 | Compresión de PDF (re-encode con calidad configurable) | Media |
-| RF-50 | Protección del PDF con contraseña (AES-256) | Media |
+| RF-47 | Incluir imágenes originales como anexos al final del DOCX (opcional) *(parcial: las imágenes se incluyen siempre)* | Baja |
+| RF-48 | ~~Exportar a **XLSX** (extracción tabular básica)~~ | Baja |
+| RF-49 | ~~Compresión de PDF (re-encode con calidad configurable)~~ | Media |
+| RF-50 | ~~Protección del PDF con contraseña (AES-256)~~ | Media |
 | RF-51 | **Compartir vía `navigator.share()`** con `files: [Blob]` → en Android abre share sheet (WhatsApp, Email, Drive, etc.) | Alta |
 | RF-52 | Fallback: si `navigator.share()` no soporta `files`, ofrecer `<a download>` + instrucción manual | Media |
 | RF-53 | **Descargar el PDF** (o cualquier export) al almacenamiento local del dispositivo | Alta |
@@ -159,10 +161,12 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RF-57 | **Dividir PDF**: seleccionar un PDF → elegir rango de páginas → generar N PDFs separados | Alta |
 | RF-58 | **Extraer páginas**: seleccionar un PDF → elegir páginas individuales → generar nuevo PDF solo con esas páginas | Alta |
 | RF-59 | **Rotar páginas**: seleccionar un PDF → rotar páginas específicas (90° CW, 90° CCW, 180°) → guardar | Alta |
-| RF-60 | **Comprimir PDF**: re-encode imágenes internas con calidad menor | Media |
+| RF-60 | ~~**Comprimir PDF**: re-encode imágenes internas con calidad menor~~ | Media |
 | RF-61 | **Eliminar páginas**: seleccionar un PDF → marcar páginas para eliminar → guardar | Media |
 
 ### 4.8 OCR de PDFs escaneados
+
+> *(Con fallas: esta sección depende de la importación de PDF de RF-37.)*
 
 | ID | Requisito | Prioridad |
 |---|---|---|
@@ -172,15 +176,15 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RF-65 | Permitir elegir idioma de OCR antes de procesar | Alta |
 | RF-66 | Mostrar progreso: "Procesando página 3 de 12..." con barra de progreso | Media |
 | RF-67 | El PDF resultante debe ser **searchable** (Ctrl+F funciona en cualquier lector) | Alta |
-| RF-68 | Opción: exportar solo el texto extraído como .txt (sin imagen) | Media |
+| RF-68 | ~~Opción: exportar solo el texto extraído como .txt (sin imagen)~~ | Media |
 
 ### 4.9 Gestión de documentos
 
 | ID | Requisito | Prioridad |
 |---|---|---|
 | RF-69 | Biblioteca local de documentos (IndexedDB vía Dexie.js) | Alta |
-| RF-70 | Organización en carpetas (local) | Media |
-| RF-71 | Tags / etiquetas (local) | Media |
+| RF-70 | ~~Organización en carpetas (local)~~ | Media |
+| RF-71 | ~~Tags / etiquetas (local)~~ | Media |
 | RF-72 | Vista previa en miniatura | Alta |
 | RF-73 | Renombrar / eliminar documentos | Alta |
 | RF-74 | Búsqueda por nombre, tag o contenido OCR | Media |
@@ -201,7 +205,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 |---|---|---|
 | RF-80 | `manifest.json` con icono, nombre, `display: standalone` | Alta |
 | RF-81 | Service Worker con cache de assets (funciona offline tras 1ª carga) | Alta |
-| RF-82 | Instalable en home screen (prompt de instalación) | Alta |
+| RF-82 | Instalable en home screen ~~(prompt de instalación)~~ | Alta |
 | RF-83 | Funciona sin conexión (cámara, filtros, OCR, exportar, PDF tools) | Alta |
 | RF-84 | Actualización automática de assets al reconectar | Media |
 
@@ -214,7 +218,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | ID | Requisito | Métrica |
 |---|---|---|
 | RNF-01 | Carga inicial (LCP) | < 5 s en 4G, < 3 s en WiFi |
-| RNF-02 | Detección de bordes (tiempo real) | ≥ 25 fps en A14 |
+| RNF-02 | ~~Detección de bordes (tiempo real)~~ | ≥ 25 fps en A14 |
 | RNF-03 | Corrección de perspectiva + filtro | < 3 s por página en A14 |
 | RNF-04 | OCR (página A4, texto limpio, 1 idioma) | < 8 s en A14 |
 | RNF-05 | Generación de PDF (10 páginas) | < 2 s |
@@ -222,9 +226,10 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RNF-07 | Tamaño del bundle inicial (JS + CSS) | < 1 MB (sin WASM) |
 | RNF-08 | Tamaño total del sitio (con WASM + 3 modelos OCR) | < 50 MB |
 | RNF-09 | OCR: usar `tessdata_fast` (modelos ~2 MB) para reducir CPU y RAM | — |
-| RNF-10 | Downscale imagen a ~1500 px antes del OCR | — |
-| RNF-11 | Detección geométrica, filtros y Tesseract.js en **Web Workers** (UI no se congela) | — |
-| RNF-12 | **Lazy load**: no cargar el motor OCR hasta que el usuario pulse "Reconocer texto" | — |
+| RNF-10 | ~~Downscale imagen a ~1500 px antes del OCR~~ | — |
+| RNF-10a | Reducir cada foto una sola vez al cargarla, antes de detectar, corregir o filtrar | Lado máximo de 2000 px |
+| RNF-11 | Detección geométrica, corrección de perspectiva y filtros en un único **Web Worker** reutilizable; Tesseract.js en su propio worker (UI no se congela) | — |
+| RNF-12 | ~~**Lazy load**: no cargar el motor OCR hasta que el usuario pulse "Reconocer texto"~~ | — |
 | RNF-13 | Unir PDFs: limitar a 50 páginas por operación (evitar crash en 4 GB RAM) | — |
 
 ### 5.2 Compatibilidad
@@ -253,7 +258,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 |---|---|
 | RNF-24 | **Cero datos** salen del dispositivo (sin analytics, sin API keys, sin CDN de terceros para datos) |
 | RNF-25 | Los documentos se almacenan **solo** en IndexedDB local |
-| RNF-26 | Opción de "modo privado": no persistir en IndexedDB (session-only) |
+| RNF-26 | ~~Opción de "modo privado": no persistir en IndexedDB (session-only)~~ |
 | RNF-27 | No usar cookies de terceros |
 | RNF-28 | CSP (Content Security Policy) estricta en el HTML |
 | RNF-29 | No usar PaddleOCR (requiere >5 min en 4 GB RAM) |
@@ -282,7 +287,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | Build tool | **Vite** | 8.4.6 | MIT | Rolldown (Rust) |
 | Estilos | **Tailwind CSS** | 4.3.5 | MIT | Config en CSS (`@theme`) |
 | Cámara | `getUserMedia()` (MediaDevices API) | — | W3C Standard | `facingMode: "environment"` |
-| Procesamiento imagen | **@techstark/opencv-js** | 5.0.0-release.1 | Apache-2.0 | WASM, build `SINGLE_FILE` |
+| Procesamiento imagen | **@techstark/opencv-js** | 5.0.0-release.1 | Apache-2.0 | Sin uso: reemplazado por un detector propio en TypeScript |
 | OCR | **Tesseract.js** | 7.0.0 | Apache-2.0 | WASM, 100+ idiomas |
 | Generar/editar PDF | **@pdfme/pdf-lib** | 6.1.13 | MIT | Fork mantenido (original abandonado) |
 | Leer/renderizar PDF | **pdfjs-dist** | 6.5.438 | Apache-2.0 | Importar PDFs, extraer texto, render a canvas |
@@ -291,7 +296,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | Exportar DOCX | **docx** | 9.x | MIT | `Document`, `Paragraph`, `TextRun`, `ImageRun` |
 | Almacenamiento | **Dexie.js** | 4.x | Apache-2.0 | Wrapper de IndexedDB, tipado |
 | PWA | **vite-plugin-pwa** (Workbox) | 1.x | MIT | Service Worker + manifest |
-| Estado | **Zustand** | 5.x | MIT | Ligero, sin boilerplate |
+| Estado | **Zustand** | 5.x | MIT | Sin uso: el estado se maneja en React |
 | Lint | **ESLint** + **Prettier** | ESLint 9.x, Prettier 3.x | MIT | Flat config |
 | Tests | **Vitest** | 3.x | MIT | Unit + integration |
 | CI/CD | **GitHub Actions** | — | — | Deploy automático a Pages |
@@ -389,12 +394,12 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 ```text
 1. Usuario abre la URL → PWA carga (SW sirve assets cacheados si está offline)
 2. Al iniciar: indexarPendientes() → procesar OCR de documentos sin completar
-3. Usuario pulsa "Escanear" → getUserMedia() → vista previa + detección de bordes
+3. Usuario pulsa "Escanear" → getUserMedia() → vista previa
 4. Captura manual → modal de mejora → detección de cuatro esquinas + homografía automática; si falla, aplicar mejora automática y no guardar una copia del original
 5. Usuario repite (N páginas) o agrega desde galería (input file / drag & drop)
 6. Usuario reordena / elimina / edita páginas
 7. (Opcional) Usuario pulsa "Reconocer texto" → Tesseract.js (Worker) → OCR
-8. (Opcional) Usuario anota, firma, marca de agua
+8. [No implementado] Usuario anota, firma, marca de agua
 9. Usuario pulsa "Exportar" → showSaveFilePicker() → PDF / JPG / TXT / DOCX
 10. (Opcional) Usuario pulsa "Compartir" → navigator.share() → WhatsApp / Email / etc.
 ```
@@ -468,12 +473,12 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | CA-02 | Al capturar un documento, la detección de cuatro esquinas y la corrección por homografía se ejecutan automáticamente; si no se detecta, se aplica una mejora automática sin guardar una copia original y se informa |
 | CA-03 | Al aplicar un filtro (B/N, Auto, etc.), el resultado se visualiza en < 3 s |
 | CA-04 | Al ejecutar OCR en una página A4 con texto impreso en español, el resultado se muestra en < 8 s con > 90% de precisión |
-| CA-05 | El PDF exportado es abrible en cualquier lector, tiene la capa de texto OCR y la contraseña (si se configura) |
+| CA-05 | El PDF exportado es abrible en cualquier lector, tiene la capa de texto OCR ~~y la contraseña (si se configura)~~ |
 | CA-06 | Al desconectar de internet, la app sigue funcionando (cámara, filtros, OCR, exportar, PDF tools) |
 | CA-07 | Al inspeccionar las network calls, ningún dato del usuario es enviado a un servidor externo |
 | CA-08 | El sitio pasa Lighthouse con ≥ 80 en Performance, Accessibility, Best Practices |
 | CA-09 | El repo tiene CI verde (lint + tests + build) en cada push a main |
-| CA-10 | Importar un PDF de 10 páginas con texto extraíble produce un documento en la biblioteca con texto buscable en < 5 s |
+| CA-10 | Importar un PDF de 10 páginas con texto extraíble produce un documento en la biblioteca con texto buscable en < 5 s *(con fallas: depende de RF-37)* |
 | CA-11 | Retirado del alcance |
 | CA-12 | La búsqueda con acentos ("café") encuentra documentos que contienen "cafe" y viceversa |
 | CA-13 | Escanear 5 páginas con la cámara y pulsar "Guardar PDF" produce un PDF de 5 páginas en < 5 s |
@@ -481,8 +486,8 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | CA-15 | Unir 3 PDFs (2+3+1 páginas) produce un PDF de 6 páginas en el orden seleccionado, en < 3 s |
 | CA-16 | Dividir un PDF de 10 páginas en "1-5" y "6-10" produce 2 PDFs correctos |
 | CA-17 | Rotar la página 3 de un PDF en 90° CW y guardar: al abrirlo, la página 3 está rotada |
-| CA-18 | Aplicar OCR a un PDF escaneado de 5 páginas (español) produce un PDF searchable en < 40 s en A14 |
-| CA-19 | El DOCX generado a partir de un PDF con texto extraíble conserva párrafos y negritas (estructura legible) |
+| CA-18 | Aplicar OCR a un PDF escaneado de 5 páginas (español) produce un PDF searchable en < 40 s en A14 *(con fallas: depende de RF-37)* |
+| CA-19 | ~~El DOCX generado a partir de un PDF con texto extraíble conserva párrafos y negritas (estructura legible)~~ |
 | CA-20 | Seleccionar 3 imágenes de la galería del celular y procesarlas produce un PDF de 3 páginas |
 | CA-21 | En PC, arrastrar 2 imágenes a la zona de drop las agrega al documento actual |
 | CA-22 | En PC, la app es completamente funcional sin cámara (solo archivos) |
