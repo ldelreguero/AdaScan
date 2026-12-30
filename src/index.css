@@ -50,6 +50,10 @@ button { cursor: pointer; }
   overflow: hidden;
 }
 
+.ada-shell.ada-shell-scanner {
+  width: min(1680px, 100%);
+}
+
 .ada-shell > main {
   height: calc(100dvh - 100px);
   overflow-y: auto;

@@ -1205,7 +1205,7 @@ function App() {
 
   return (
     <div className={`ada-app ${theme}`}>
-      <div className="ada-shell">
+      <div className={`ada-shell ${section === 'escanear' ? 'ada-shell-scanner' : ''}`}>
         {isImprovingCapture && (
           <div
             className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4"
