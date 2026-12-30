@@ -10,6 +10,9 @@ import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
 import { parsePageRange } from './lib/pdfRange'
 import { validateDocumentFile, validateImageFiles } from './lib/fileValidation'
+import {
+  createLiveCornerTracker, mapCornersToObjectContain, updateLiveCornerTracker,
+} from './lib/liveCorners'
 
 type Section = 'inicio' | 'escanear' | 'editar' | 'exportar' | 'documentos' | 'herramientas'
 type FilterName = 'Auto' | 'Blanco y negro' | 'Grises' | 'Color' | 'Sin sombras'
@@ -309,23 +312,28 @@ function App() {
 
   useEffect(() => {
     if (!stream || section !== 'escanear') return
+    const video = videoRef.current
+    if (!video) return
     let inProgress = false
     let frameSize = { width: 0, height: 0 }
+    const tracker = createLiveCornerTracker()
     const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
     worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null }>) => {
       inProgress = false
-      if (!event.data.ok || !event.data.corners) {
-        setLiveCorners(null)
-        return
-      }
-      setLiveCorners(event.data.corners.map((corner) => ({
-        x: corner.x / frameSize.width,
-        y: corner.y / frameSize.height,
-      })))
+      const candidate = event.data.ok && event.data.corners
+        ? mapCornersToObjectContain(
+          event.data.corners,
+          frameSize.width,
+          frameSize.height,
+          video.clientWidth,
+          video.clientHeight,
+        )
+        : null
+      setLiveCorners(updateLiveCornerTracker(tracker, candidate, performance.now()))
     }
     worker.onerror = () => {
       inProgress = false
-      setLiveCorners(null)
+      setLiveCorners(updateLiveCornerTracker(tracker, null, performance.now()))
       setMessage('No pude analizar los bordes de la cámara.')
     }
     const timer = window.setInterval(() => {
@@ -348,12 +356,14 @@ function App() {
         worker.postMessage({ type: 'detect', bitmap }, [bitmap])
       }).catch((error: unknown) => {
         inProgress = false
+        setLiveCorners(updateLiveCornerTracker(tracker, null, performance.now()))
         setMessage(error instanceof Error ? error.message : 'No pude analizar el encuadre.')
       })
     }, 700)
     return () => {
       window.clearInterval(timer)
       worker.terminate()
+      setLiveCorners(null)
     }
   }, [stream, section])
 
