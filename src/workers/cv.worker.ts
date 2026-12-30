@@ -1,24 +1,13 @@
+import { orderQuadrilateral } from '../lib/corners'
+import { detectQuadrilateralFromEdges } from '../lib/documentDetection'
+
 interface CvPoint { x: number; y: number }
 type CvRequest =
-  | { type: 'detect'; bitmap: ImageBitmap; opencvUrl: string }
-  | { type: 'warp'; bitmap: ImageBitmap; corners: CvPoint[]; opencvUrl: string }
+  | { type: 'detect'; bitmap: ImageBitmap }
+  | { type: 'warp'; bitmap: ImageBitmap; corners: CvPoint[] }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
-}
-
-function strongestLine(scores: number[], start: number, end: number): number {
-  const margin = Math.max(2, Math.round((end - start) * 0.03))
-  let best = start
-  let bestValue = -1
-  for (let index = start + margin; index < end - margin; index += 1) {
-    const value = scores[index] + scores[index - 1] * 0.35 + scores[index + 1] * 0.35
-    if (value > bestValue) {
-      bestValue = value
-      best = index
-    }
-  }
-  return best
 }
 
 function detectCorners(bitmap: ImageBitmap): CvPoint[] | null {
@@ -30,7 +19,7 @@ function detectCorners(bitmap: ImageBitmap): CvPoint[] | null {
   if (!context) return null
   context.drawImage(bitmap, 0, 0, width, height)
   const pixels = context.getImageData(0, 0, width, height).data
-  const gray = new Uint8ClampedArray(width * height)
+  const gray = new Uint8Array(width * height)
   const edges = new Uint8Array(width * height)
   for (let index = 0, pixel = 0; index < pixels.length; index += 4, pixel += 1) {
     gray[pixel] = Math.round(pixels[index] * 0.299 + pixels[index + 1] * 0.587 + pixels[index + 2] * 0.114)
@@ -45,39 +34,14 @@ function detectCorners(bitmap: ImageBitmap): CvPoint[] | null {
       const gy =
         -gray[index - width - 1] - 2 * gray[index - width] - gray[index - width + 1]
         + gray[index + width - 1] + 2 * gray[index + width] + gray[index + width + 1]
-      edges[index] = clamp(Math.round(Math.sqrt(gx * gx + gy * gy)), 0, 255)
+      edges[index] = Math.hypot(gx, gy) > 85 ? 1 : 0
     }
   }
-
-  const horizontal = new Array<number>(height).fill(0)
-  const vertical = new Array<number>(width).fill(0)
-  for (let y = 0; y < height; y += 1) {
-    let line = 0
-    for (let x = 0; x < width; x += 1) line += edges[y * width + x]
-    horizontal[y] = line / width
-  }
-  for (let x = 0; x < width; x += 1) {
-    let line = 0
-    for (let y = 0; y < height; y += 1) line += edges[y * width + x]
-    vertical[x] = line / height
-  }
-
-  const top = strongestLine(horizontal, 0, Math.round(height * 0.55))
-  const bottom = strongestLine(horizontal, Math.round(height * 0.45), height)
-  const left = strongestLine(vertical, 0, Math.round(width * 0.55))
-  const right = strongestLine(vertical, Math.round(width * 0.45), width)
-  const docWidth = (right - left) / width
-  const docHeight = (bottom - top) / height
-  if (docWidth < 0.28 || docHeight < 0.28) return null
-
+  const best = detectQuadrilateralFromEdges(edges, width, height)
+  if (!best) return null
   const scaleX = bitmap.width / width
   const scaleY = bitmap.height / height
-  return [
-    { x: left * scaleX, y: top * scaleY },
-    { x: right * scaleX, y: top * scaleY },
-    { x: right * scaleX, y: bottom * scaleY },
-    { x: left * scaleX, y: bottom * scaleY },
-  ]
+  return best.map((point) => ({ x: point.x * scaleX, y: point.y * scaleY }))
 }
 
 function solveHomography(source: CvPoint[], destination: CvPoint[]): number[] {
@@ -132,21 +96,17 @@ function invert3x3(matrix: number[]): number[] {
 }
 
 self.onmessage = async (event: MessageEvent<CvRequest>) => {
+  const { bitmap } = event.data
   try {
-    const { bitmap } = event.data
     if (event.data.type === 'detect') {
-      const corners = detectCorners(bitmap)
-      bitmap.close()
+      const corners = await detectCorners(bitmap)
       self.postMessage({ ok: true, corners })
       return
     }
 
     const corners = event.data.corners
     if (corners.length !== 4) throw new Error('Se requieren cuatro bordes')
-    const tl = corners.reduce((best, point) => point.x + point.y < best.x + best.y ? point : best)
-    const br = corners.reduce((best, point) => point.x + point.y > best.x + best.y ? point : best)
-    const tr = corners.reduce((best, point) => point.x - point.y > best.x - best.y ? point : best)
-    const bl = corners.reduce((best, point) => point.x - point.y < best.x - best.y ? point : best)
+    const [tl, tr, br, bl] = orderQuadrilateral(corners)
     const width = Math.round(Math.max(
       Math.hypot(br.x - bl.x, br.y - bl.y),
       Math.hypot(tr.x - tl.x, tr.y - tl.y),
@@ -198,9 +158,10 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
     }
     outputContext.putImageData(outputPixels, 0, 0)
     const blob = await output.convertToBlob({ type: 'image/jpeg', quality: 0.92 })
-    bitmap.close()
     self.postMessage({ ok: true, blob })
   } catch (error) {
     self.postMessage({ ok: false, error: error instanceof Error ? error.message : 'Error de bordes' })
+  } finally {
+    bitmap.close()
   }
 }

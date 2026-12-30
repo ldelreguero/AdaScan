@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from 'react'
+import {
+  useEffect, useRef, useState, type ChangeEvent, type DragEvent, type PointerEvent as ReactPointerEvent,
+} from 'react'
 import {
   Archive, Camera, FilePlus2, Files, FolderInput, Home, ImagePlus,
   Languages, Moon, ScanLine, Share2, Sun, Trash2,
-  Upload, Download, RotateCw, RotateCcw, Copy, ArrowLeft, ArrowRight,
+  Upload, Download, RotateCw, RotateCcw, Copy,
 } from 'lucide-react'
 import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
@@ -23,6 +25,90 @@ interface PageItem {
 }
 
 interface DetectedCorner { x: number; y: number }
+interface CvWorkerResponse {
+  ok: boolean
+  corners?: DetectedCorner[] | null
+  blob?: Blob
+  error?: string
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
+
+function createCvWorker(): Worker {
+  return new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
+}
+
+async function detectCornersFromBlob(blob: Blob): Promise<DetectedCorner[] | null> {
+  const bitmap = await createBitmapFromBlob(blob)
+  const worker = createCvWorker()
+  return await new Promise((resolve, reject) => {
+    let settled = false
+    const timeout = window.setTimeout(() => fail(new Error('La detección de bordes tardó demasiado.')), 20000)
+    const finish = () => {
+      settled = true
+      window.clearTimeout(timeout)
+      worker.terminate()
+    }
+    const fail = (error: Error) => {
+      if (settled) return
+      finish()
+      reject(error)
+    }
+
+    worker.onmessage = (event: MessageEvent<CvWorkerResponse>) => {
+      if (settled) return
+      if (!event.data.ok) {
+        fail(new Error(event.data.error ?? 'No se pudieron detectar los bordes.'))
+        return
+      }
+      finish()
+      resolve(event.data.corners ?? null)
+    }
+    worker.onerror = () => fail(new Error('No se pudo iniciar el detector de esquinas.'))
+    try {
+      worker.postMessage({ type: 'detect', bitmap }, [bitmap])
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen al detector.'))
+    }
+  })
+}
+
+async function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Promise<Blob> {
+  const bitmap = await createBitmapFromBlob(blob)
+  const worker = createCvWorker()
+  return await new Promise((resolve, reject) => {
+    let settled = false
+    const timeout = window.setTimeout(() => fail(new Error('La corrección de perspectiva tardó demasiado.')), 20000)
+    const finish = () => {
+      settled = true
+      window.clearTimeout(timeout)
+      worker.terminate()
+    }
+    const fail = (error: Error) => {
+      if (settled) return
+      finish()
+      reject(error)
+    }
+
+    worker.onmessage = (event: MessageEvent<CvWorkerResponse>) => {
+      if (settled) return
+      if (!event.data.ok || !event.data.blob) {
+        fail(new Error(event.data.error ?? 'No se pudo corregir la perspectiva.'))
+        return
+      }
+      finish()
+      resolve(event.data.blob)
+    }
+    worker.onerror = () => fail(new Error('No se pudo iniciar la corrección de perspectiva.'))
+    try {
+      worker.postMessage({ type: 'warp', bitmap, corners }, [bitmap])
+    } catch (error) {
+      fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen para corregir.'))
+    }
+  })
+}
 
 function downloadBlobDirectly(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob)
@@ -76,7 +162,7 @@ async function saveBlob(blob: Blob, filename: string) {
 }
 
 async function rotateBlob(blob: Blob, degrees: 90 | 270 | 180): Promise<Blob> {
-  const bitmap = await createImageBitmap(blob)
+  const bitmap = await createBitmapFromBlob(blob)
   const canvas = document.createElement('canvas')
   canvas.width = degrees === 180 ? bitmap.width : bitmap.height
   canvas.height = degrees === 180 ? bitmap.height : bitmap.width
@@ -91,11 +177,29 @@ async function rotateBlob(blob: Blob, degrees: 90 | 270 | 180): Promise<Blob> {
   )
 }
 
+async function createBitmapFromBlob(blob: Blob): Promise<ImageBitmap> {
+  try {
+    return await createImageBitmap(blob)
+  } catch (error) {
+    if (blob.type !== 'image/svg+xml') throw error
+    const url = URL.createObjectURL(blob)
+    const image = new Image()
+    try {
+      image.src = url
+      await image.decode()
+      return await createImageBitmap(image)
+    } finally {
+      URL.revokeObjectURL(url)
+    }
+  }
+}
+
 function App() {
   const videoRef = useRef<HTMLVideoElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const documentRef = useRef<HTMLInputElement>(null)
   const pdfToolRef = useRef<HTMLInputElement>(null)
+  const imagePreviewRef = useRef<HTMLImageElement>(null)
   const [section, setSection] = useState<Section>('inicio')
   const [stream, setStream] = useState<MediaStream | null>(null)
   const [pages, setPages] = useState<PageItem[]>([])
@@ -103,9 +207,8 @@ function App() {
   const [search, setSearch] = useState('')
   const [language, setLanguage] = useState('spa')
   const [filter, setFilter] = useState<FilterName>('Auto')
-  const [scanMode, setScanMode] = useState('Documento')
-  const [captureMode, setCaptureMode] = useState('Manual')
   const [message, setMessage] = useState('')
+  const [isImprovingCapture, setIsImprovingCapture] = useState(false)
   const [ocrStatus, setOcrStatus] = useState('')
   const [isDragOver, setIsDragOver] = useState(false)
   const [filename, setFilename] = useState(`documento-${new Date().toISOString().slice(0, 10)}.pdf`)
@@ -127,6 +230,7 @@ function App() {
   const [cropBottom, setCropBottom] = useState(100)
   const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
   const [liveCorners, setLiveCorners] = useState<DetectedCorner[] | null>(null)
+  const cropDragRef = useRef<{ handle: string; rect: DOMRect } | null>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('ada-scan-theme')
     if (saved === 'light' || saved === 'dark') return saved
@@ -156,6 +260,14 @@ function App() {
     localStorage.setItem('ada-scan-theme', theme)
     document.documentElement.style.colorScheme = theme
   }, [theme])
+
+  useEffect(() => {
+    setCropLeft(0)
+    setCropTop(0)
+    setCropRight(100)
+    setCropBottom(100)
+    setDetectedCorners(null)
+  }, [activePageIndex])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -196,16 +308,26 @@ function App() {
   }, [language])
 
   useEffect(() => {
-    if (!stream || captureMode !== 'Automática') return
-    const timer = window.setTimeout(() => {
-      void capturePhoto()
-    }, 2500)
-    return () => window.clearTimeout(timer)
-  }, [stream, captureMode])
-
-  useEffect(() => {
     if (!stream || section !== 'escanear') return
     let inProgress = false
+    let frameSize = { width: 0, height: 0 }
+    const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
+    worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null }>) => {
+      inProgress = false
+      if (!event.data.ok || !event.data.corners) {
+        setLiveCorners(null)
+        return
+      }
+      setLiveCorners(event.data.corners.map((corner) => ({
+        x: corner.x / frameSize.width,
+        y: corner.y / frameSize.height,
+      })))
+    }
+    worker.onerror = () => {
+      inProgress = false
+      setLiveCorners(null)
+      setMessage('No pude analizar los bordes de la cámara.')
+    }
     const timer = window.setInterval(() => {
       if (inProgress) return
       const video = videoRef.current
@@ -217,28 +339,22 @@ function App() {
       const context = canvas.getContext('2d')
       if (!context) return
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      inProgress = true
       void new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('No se pudo analizar el encuadre')), 'image/jpeg', 0.75)
       }).then(async (blob) => {
-        inProgress = true
-        const bitmap = await createImageBitmap(blob)
-        const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
-        worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null }>) => {
-          worker.terminate()
-          inProgress = false
-          if (!event.data.ok || !event.data.corners) {
-            setLiveCorners(null)
-            return
-          }
-          setLiveCorners(event.data.corners.map((corner) => ({
-            x: corner.x / canvas.width,
-            y: corner.y / canvas.height,
-          })))
-        }
+        const bitmap = await createBitmapFromBlob(blob)
+        frameSize = { width: canvas.width, height: canvas.height }
         worker.postMessage({ type: 'detect', bitmap }, [bitmap])
+      }).catch((error: unknown) => {
+        inProgress = false
+        setMessage(error instanceof Error ? error.message : 'No pude analizar el encuadre.')
       })
-    }, 1800)
-    return () => window.clearInterval(timer)
+    }, 700)
+    return () => {
+      window.clearInterval(timer)
+      worker.terminate()
+    }
   }, [stream, section])
 
   function startIntro() {
@@ -272,39 +388,76 @@ function App() {
 
   async function capturePhoto() {
     const video = videoRef.current
-    if (!video) return
-    if (video.readyState < 2) {
-      setMessage('Esperando la vista previa de la cámara.')
-      await new Promise<void>((resolve) => {
-        const handleReady = () => {
-          video.removeEventListener('loadeddata', handleReady)
-          resolve()
+    if (!video || isImprovingCapture) return
+    setMessage('')
+    setIsImprovingCapture(true)
+    try {
+      if (video.readyState < 2) {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = window.setTimeout(() => {
+            cleanup()
+            reject(new Error('La cámara no entregó un fotograma a tiempo.'))
+          }, 10000)
+          const cleanup = () => {
+            window.clearTimeout(timeout)
+            video.removeEventListener('loadeddata', handleReady)
+            video.removeEventListener('error', handleError)
+          }
+          const handleReady = () => {
+            cleanup()
+            resolve()
+          }
+          const handleError = () => {
+            cleanup()
+            reject(new Error('No se pudo leer el fotograma de la cámara.'))
+          }
+          video.addEventListener('loadeddata', handleReady, { once: true })
+          video.addEventListener('error', handleError, { once: true })
+        })
+      }
+      if (!video.videoWidth || !video.videoHeight) throw new Error('La cámara no entregó una imagen válida.')
+      const canvas = document.createElement('canvas')
+      const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight))
+      canvas.width = Math.round(video.videoWidth * scale)
+      canvas.height = Math.round(video.videoHeight * scale)
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('No se pudo preparar la captura.')
+      context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      const originalBlob = await new Promise<Blob>((resolve, reject) =>
+        canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo capturar')), 'image/jpeg', 0.92),
+      )
+
+      try {
+        const corners = await detectCornersFromBlob(originalBlob)
+        if (!corners) {
+          addBlobs([originalBlob])
+          setMessage('No encontré cuatro esquinas; guardé la captura original sin corregir.')
+          return
         }
-        video.addEventListener('loadeddata', handleReady, { once: true })
-      })
+        const correctedBlob = await correctPerspectiveBlob(originalBlob, corners)
+        addBlobs([correctedBlob], [originalBlob])
+        setMessage('Captura mejorada automáticamente.')
+      } catch (error) {
+        addBlobs([originalBlob])
+        const detail = error instanceof Error ? error.message : 'Error desconocido.'
+        setMessage(`No pude mejorar la captura; guardé la original. ${detail}`)
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'No pude capturar la imagen.')
+    } finally {
+      setIsImprovingCapture(false)
     }
-    const canvas = document.createElement('canvas')
-    const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight))
-    canvas.width = Math.round(video.videoWidth * scale)
-    canvas.height = Math.round(video.videoHeight * scale)
-    const context = canvas.getContext('2d')
-    if (!context) return
-    context.drawImage(video, 0, 0, canvas.width, canvas.height)
-    const blob = await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob((value) => value ? resolve(value) : reject(new Error('No se pudo capturar')), 'image/jpeg', 0.92),
-    )
-    addBlobs([blob])
   }
 
-  function addBlobs(blobs: Blob[]) {
-    const items = blobs.filter((blob) => blob.type.startsWith('image/')).map((blob, index) => ({
+  function addBlobs(blobs: Blob[], originalBlobs: Blob[] = blobs) {
+    const items = blobs.flatMap((blob, index) => blob.type.startsWith('image/') ? [{
       id: crypto.randomUUID(),
       name: `Página ${pages.length + index + 1}`,
       blob,
       url: URL.createObjectURL(blob),
       ocrText: '',
-      originalBlob: blob,
-    }))
+      originalBlob: originalBlobs[index] ?? blob,
+    }] : [])
     setPages((current) => [...current, ...items])
     setSection('editar')
   }
@@ -321,7 +474,8 @@ function App() {
     addBlobs(files)
   }
 
-  function onDrop(event: DragEvent<HTMLDivElement>) {
+  function onDrop(event: DragEvent<HTMLElement>) {
+    if (!Array.from(event.dataTransfer.types).includes('Files')) return
     event.preventDefault()
     setIsDragOver(false)
     const files = Array.from(event.dataTransfer.files)
@@ -333,8 +487,26 @@ function App() {
     addBlobs(files)
   }
 
+  function onDragOver(event: DragEvent<HTMLElement>) {
+    if (!Array.from(event.dataTransfer.types).includes('Files')) return
+    event.preventDefault()
+    setIsDragOver(true)
+  }
+
+  function onDragLeave(event: DragEvent<HTMLElement>) {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+    setIsDragOver(false)
+  }
+
   function removePage(id: string) {
+    const removedIndex = pages.findIndex((page) => page.id === id)
     setPages((current) => current.filter((page) => page.id !== id))
+    if (removedIndex >= 0) {
+      setActivePageIndex((current) => {
+        if (current < removedIndex) return current
+        return Math.max(0, current - 1)
+      })
+    }
   }
 
   function duplicatePage(id: string) {
@@ -349,21 +521,52 @@ function App() {
     })
   }
 
-  function movePage(index: number, offset: number) {
+  function reorderPage(fromIndex: number, toIndex: number) {
     setPages((current) => {
-      const target = index + offset
-      if (target < 0 || target >= current.length) return current
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0
+        || fromIndex >= current.length || toIndex >= current.length) return current
       const next = [...current]
-      ;[next[index], next[target]] = [next[target], next[index]]
+      const [moved] = next.splice(fromIndex, 1)
+      next.splice(toIndex, 0, moved)
       return next
     })
+    setActivePageIndex((current) => {
+      if (current === fromIndex) return toIndex
+      if (fromIndex < current && current <= toIndex) return current - 1
+      if (toIndex <= current && current < fromIndex) return current + 1
+      return current
+    })
+  }
+
+  function beginCropDrag(handle: string, event: ReactPointerEvent<SVGCircleElement>) {
+    event.preventDefault()
+    const svg = event.currentTarget.ownerSVGElement
+    if (!svg) return
+    svg.setPointerCapture(event.pointerId)
+    cropDragRef.current = { handle, rect: svg.getBoundingClientRect() }
+  }
+
+  function updateCropDrag(event: ReactPointerEvent<SVGSVGElement>) {
+    const drag = cropDragRef.current
+    if (!drag) return
+    const x = clamp((event.clientX - drag.rect.left) / drag.rect.width * 100, 0, 100)
+    const y = clamp((event.clientY - drag.rect.top) / drag.rect.height * 100, 0, 100)
+    const minSize = 5
+    if (drag.handle.includes('w')) setCropLeft(Math.min(x, cropRight - minSize))
+    if (drag.handle.includes('e')) setCropRight(Math.max(x, cropLeft + minSize))
+    if (drag.handle.includes('n')) setCropTop(Math.min(y, cropBottom - minSize))
+    if (drag.handle.includes('s')) setCropBottom(Math.max(y, cropTop + minSize))
+  }
+
+  function endCropDrag() {
+    cropDragRef.current = null
   }
 
   async function applyFilter() {
     if (!pages.length) return
     setMessage(`Aplicando filtro ${filter.toLowerCase()}.`)
     const updated = await Promise.all(pages.map(async (page) => {
-      const bitmap = await createImageBitmap(page.originalBlob)
+      const bitmap = await createBitmapFromBlob(page.blob)
       const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
       const blob = await new Promise<Blob>((resolve, reject) => {
         worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
@@ -383,7 +586,7 @@ function App() {
     if (!pages.length) return
     setMessage('Aplicando ajustes.')
     const updated = await Promise.all(pages.map(async (page) => {
-      const bitmap = await createImageBitmap(page.blob)
+      const bitmap = await createBitmapFromBlob(page.blob)
       const worker = new Worker(new URL('./workers/image.worker.ts', import.meta.url), { type: 'module' })
       const blob = await new Promise<Blob>((resolve, reject) => {
         worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
@@ -432,16 +635,19 @@ function App() {
     if (!page) return
     const updated = await Promise.all(pages.map(async (item) => {
       if (item.id !== page.id) return item
-      const bitmap = await createImageBitmap(page.blob)
-      const left = Math.max(0, cropLeft)
-      const top = Math.max(0, cropTop)
-      const right = Math.min(100, cropRight)
-      const bottom = Math.min(100, cropBottom)
+      const bitmap = await createBitmapFromBlob(page.blob)
+      const left = clamp(cropLeft, 0, 95)
+      const top = clamp(cropTop, 0, 95)
+      const right = clamp(cropRight, left + 5, 100)
+      const bottom = clamp(cropBottom, top + 5, 100)
       const sx = Math.round(bitmap.width * left / 100)
       const sy = Math.round(bitmap.height * top / 100)
       const sw = Math.max(1, Math.round(bitmap.width * (right - left) / 100))
       const sh = Math.max(1, Math.round(bitmap.height * (bottom - top) / 100))
-      if (sw >= bitmap.width && sh >= bitmap.height) return page
+      if (sw >= bitmap.width && sh >= bitmap.height) {
+        bitmap.close()
+        return page
+      }
       const canvas = document.createElement('canvas')
       canvas.width = sw
       canvas.height = sh
@@ -465,38 +671,16 @@ function App() {
   async function detectDocumentBounds() {
     const page = pages[activePageIndex]
     if (!page) return
-    setMessage('Detectando bordes con OpenCV...')
+    setDetectedCorners(null)
+    setMessage('Detectando cuatro esquinas...')
     try {
-      const bitmap = await createImageBitmap(page.blob)
-      const fallbackCorners: DetectedCorner[] = [
-        { x: bitmap.width * 0.08, y: bitmap.height * 0.08 },
-        { x: bitmap.width * 0.92, y: bitmap.height * 0.08 },
-        { x: bitmap.width * 0.92, y: bitmap.height * 0.92 },
-        { x: bitmap.width * 0.08, y: bitmap.height * 0.92 },
-      ]
-      setDetectedCorners(fallbackCorners)
-      await applyDetectedPerspective(fallbackCorners)
-      const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
-      const result = await new Promise<{ corners: DetectedCorner[] | null }>((resolve, reject) => {
-        const timeout = window.setTimeout(() => {
-          worker.terminate()
-          resolve({ corners: null })
-        }, 8000)
-        worker.onmessage = (event: MessageEvent<{ ok: boolean; corners?: DetectedCorner[] | null; error?: string }>) => {
-          window.clearTimeout(timeout)
-          worker.terminate()
-          if (event.data.ok) resolve({ corners: event.data.corners ?? null })
-          else reject(new Error(event.data.error ?? 'No se pudieron detectar los bordes'))
-        }
-        worker.postMessage({ type: 'detect', bitmap }, [bitmap])
-      })
-      if (!result.corners) {
-        setMessage('Se aplicó un recorte seguro; para mejor precisión puedes ajustar los márgenes.')
+      const corners = await detectCornersFromBlob(page.blob)
+      if (!corners) {
+        setMessage('No encontré cuatro esquinas. Podés ajustar el recorte manual o usar la imagen como está.')
         return
       }
-      setDetectedCorners(result.corners)
-      setMessage('Bordes detectados. Aplicando perspectiva.')
-      await applyDetectedPerspective(result.corners)
+      setDetectedCorners(corners)
+      setMessage('Cuatro esquinas detectadas. Revisá el contorno y aplicá la perspectiva.')
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No pude detectar los bordes.')
     }
@@ -513,16 +697,7 @@ function App() {
     if (!page) return
     setMessage('Corrigiendo perspectiva.')
     try {
-      const bitmap = await createImageBitmap(page.blob)
-      const worker = new Worker(new URL('./workers/cv.worker.ts', import.meta.url), { type: 'module' })
-      const blob = await new Promise<Blob>((resolve, reject) => {
-        worker.onmessage = (event: MessageEvent<{ ok: boolean; blob?: Blob; error?: string }>) => {
-          worker.terminate()
-          if (event.data.ok && event.data.blob) resolve(event.data.blob)
-          else reject(new Error(event.data.error ?? 'No se pudo corregir la perspectiva'))
-        }
-        worker.postMessage({ type: 'warp', bitmap, corners }, [bitmap])
-      })
+      const blob = await correctPerspectiveBlob(page.blob, corners)
       setPages((current) => current.map((item, index) =>
         index === activePageIndex ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
       ))
@@ -538,6 +713,7 @@ function App() {
     setCropTop(0)
     setCropRight(100)
     setCropBottom(100)
+    setDetectedCorners(null)
     setMessage('Se usará la página como está.')
   }
 
@@ -1012,6 +1188,12 @@ function App() {
     { id: 'documentos', label: 'Documentos', icon: Files },
     { id: 'herramientas', label: 'Herramientas', icon: Archive },
   ]
+  const cropHandles = [
+    { id: 'nw', x: cropLeft, y: cropTop },
+    { id: 'ne', x: cropRight, y: cropTop },
+    { id: 'se', x: cropRight, y: cropBottom },
+    { id: 'sw', x: cropLeft, y: cropBottom },
+  ]
 
   return (
     <div className={`ada-app ${theme}`}>
@@ -1071,6 +1253,26 @@ function App() {
               <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('inicio')}>Atrás</button>
               <h1 className="text-2xl font-bold">Escanear documento</h1>
             </div>
+            {isImprovingCapture && (
+              <div
+                className="fixed inset-0 z-50 grid place-items-center bg-slate-950/60 p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="capture-progress-title"
+                aria-busy="true"
+              >
+                <div className="ada-panel flex max-w-sm items-center gap-4 p-5 shadow-xl">
+                  <span
+                    className="h-8 w-8 shrink-0 animate-spin rounded-full border-4 border-[#5B3E96] border-t-transparent"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <h2 id="capture-progress-title" className="font-bold">Mejorando captura</h2>
+                    <p className="mt-1 text-sm text-slate-600">Detectando bordes y corrigiendo perspectiva.</p>
+                  </div>
+                </div>
+              </div>
+            )}
             <div className="ada-panel overflow-hidden">
               <div className="relative">
                 <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
@@ -1087,7 +1289,7 @@ function App() {
               </div>
               <div className="p-3">
                 <div className="grid grid-cols-2 gap-2">
-                  <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera}>
+                  <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera} disabled={isImprovingCapture}>
                     <Camera className="mr-2 inline" size={18} /> {stream ? 'Capturar' : 'Abrir cámara'}
                   </button>
                   <button type="button" className="ada-secondary min-h-11" onClick={() => fileRef.current?.click()}>
@@ -1098,44 +1300,84 @@ function App() {
                 <input ref={fileRef} className="hidden" type="file" accept="image/*" multiple onChange={onFiles} />
               </div>
             </div>
-            <fieldset className="mt-4">
-              <legend className="mb-2 font-bold">Modo</legend>
-              <div className="flex gap-2 overflow-x-auto">
-                {['Documento', 'Pizarra', 'Identificación'].map((mode) => (
-                  <button key={mode} type="button" className={`ada-chip ${scanMode === mode ? 'active' : ''}`} onClick={() => setScanMode(mode)}>{mode}</button>
-                ))}
-              </div>
-            </fieldset>
-            <fieldset className="mt-4">
-              <legend className="mb-2 font-bold">Captura</legend>
-              <div className="flex gap-2">
-                {['Manual', 'Automática'].map((mode) => (
-                  <button key={mode} type="button" className={`ada-chip ${captureMode === mode ? 'active' : ''}`} onClick={() => setCaptureMode(mode)}>{mode}</button>
-                ))}
-              </div>
-            </fieldset>
             {message && <p className="ada-status mt-4" role="status">{message}</p>}
           </main>
         )}
 
         {section === 'editar' && (
-          <main className="px-4 py-6">
+          <main
+            className="relative px-4 py-6"
+            onDragOver={onDragOver}
+            onDragLeave={onDragLeave}
+            onDrop={onDrop}
+          >
+            {isDragOver && (
+              <div className="pointer-events-none absolute inset-3 z-20 grid place-items-center rounded-2xl border-2 border-dashed border-[#5B3E96] bg-[#ECE7F6]/90 p-8 text-center text-lg font-semibold text-[#1E2340]">
+                Soltá las imágenes para agregarlas como páginas.
+              </div>
+            )}
             <div className="mb-4 flex items-center justify-between">
               <button type="button" className="ada-secondary min-h-10 px-3" onClick={() => setSection('escanear')}>Atrás</button>
               <h1 className="text-2xl font-bold">Editar página</h1>
-              <span className="text-sm text-slate-600">{pages.length ? `Página ${pages.findIndex((page) => page.id === pages[0].id) + 1} de ${pages.length}` : 'Sin páginas'}</span>
+              <span className="text-sm text-slate-600">{pages.length ? `Página ${activePageIndex + 1} de ${pages.length}` : 'Sin páginas'}</span>
             </div>
             {pages[activePageIndex] ? (
-              <div className="ada-panel mb-4 p-3">
-                <img src={pages[activePageIndex].url} alt={`Vista previa de la página ${activePageIndex + 1}`} className="mx-auto max-h-[480px] rounded-lg object-contain" />
+              <div className="ada-panel mb-4 p-3 text-center">
+                <div className="relative inline-block max-w-full">
+                  <img
+                    ref={imagePreviewRef}
+                    src={pages[activePageIndex].url}
+                    alt={`Vista previa de la página ${activePageIndex + 1}`}
+                    className="block max-h-[480px] max-w-full rounded-lg object-contain"
+                  />
+                  <svg
+                    className="absolute inset-0 h-full w-full touch-none overflow-visible"
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    aria-label="Controles para ajustar el recorte"
+                    onPointerMove={updateCropDrag}
+                    onPointerUp={endCropDrag}
+                    onPointerCancel={endCropDrag}
+                  >
+                    {detectedCorners && imagePreviewRef.current && (
+                      <polygon
+                        points={detectedCorners.map((corner) => (
+                          `${corner.x / imagePreviewRef.current!.naturalWidth * 100},${corner.y / imagePreviewRef.current!.naturalHeight * 100}`
+                        )).join(' ')}
+                        fill="rgba(236,231,246,0.12)"
+                        stroke="#5B3E96"
+                        strokeWidth="0.8"
+                        strokeDasharray="2 1"
+                      />
+                    )}
+                    <rect
+                      x={cropLeft}
+                      y={cropTop}
+                      width={cropRight - cropLeft}
+                      height={cropBottom - cropTop}
+                      fill="rgba(91,62,150,0.08)"
+                      stroke="#5B3E96"
+                      strokeWidth="0.8"
+                      pointerEvents="none"
+                    />
+                    {cropHandles.map((handle) => (
+                      <circle
+                        key={handle.id}
+                        cx={handle.x}
+                        cy={handle.y}
+                        r="2"
+                        fill="#5B3E96"
+                        stroke="#fff"
+                        strokeWidth="0.8"
+                        className="cursor-move"
+                        onPointerDown={(event) => beginCropDrag(handle.id, event)}
+                      />
+                    ))}
+                  </svg>
+                </div>
               </div>
             ) : (
-              <div
-                className="ada-panel mb-4 p-8 text-center"
-                onDragOver={(event) => { event.preventDefault(); setIsDragOver(true) }}
-                onDragLeave={() => setIsDragOver(false)}
-                onDrop={onDrop}
-              >
+              <div className="ada-panel mb-4 p-8 text-center">
                 <FilePlus2 className="mx-auto mb-2 text-[#5B3E96]" />
                 {isDragOver ? 'Soltá las imágenes aquí.' : 'Subí imágenes o arrastralas desde el PC.'}
               </div>
@@ -1161,13 +1403,8 @@ function App() {
               <label className="block text-sm">Saturación <input className="w-full" type="range" min="0" max="2" step="0.1" value={saturation} onChange={(event) => setSaturation(Number(event.target.value))} /></label>
               <label className="block text-sm">Nitidez <input className="w-full" type="range" min="0" max="2" step="0.1" value={sharpness} onChange={(event) => setSharpness(Number(event.target.value))} /></label>
               <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={applyAdjustments} disabled={!pages.length}>Aplicar ajustes</button>
-              <div className="mt-3 grid grid-cols-2 gap-2">
-                <label>Izquierda <input className="ada-input" type="number" min="0" max="100" value={cropLeft} onChange={(event) => setCropLeft(Number(event.target.value))} /></label>
-                <label>Superior <input className="ada-input" type="number" min="0" max="100" value={cropTop} onChange={(event) => setCropTop(Number(event.target.value))} /></label>
-                <label>Derecha <input className="ada-input" type="number" min="0" max="100" value={cropRight} onChange={(event) => setCropRight(Number(event.target.value))} /></label>
-                <label>Inferior <input className="ada-input" type="number" min="0" max="100" value={cropBottom} onChange={(event) => setCropBottom(Number(event.target.value))} /></label>
-              </div>
-              <button type="button" className="ada-secondary mt-3 min-h-11 w-full" onClick={applyCrop} disabled={!pages.length}>Recortar</button>
+              <p className="mt-3 text-sm text-slate-600">Arrastrá las esquinas de la vista previa para definir el área.</p>
+              <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={applyCrop} disabled={!pages.length}>Aplicar recorte</button>
               <div className="mt-2 grid grid-cols-2 gap-2">
                 <button type="button" className="ada-secondary min-h-11" onClick={detectDocumentBounds}>Detectar bordes</button>
                 <button type="button" className="ada-secondary min-h-11" onClick={usePageAsIs}>Usar como está</button>
@@ -1175,17 +1412,35 @@ function App() {
                   <button type="button" className="ada-primary col-span-2 min-h-11" onClick={applyPerspective}>Aplicar corrección de perspectiva</button>
                 )}
               </div>
+              {message && <p className="ada-status mt-3" role="status">{message}</p>}
             </div>
             {pages.length > 1 && (
               <div className="ada-panel mb-4 p-4">
                 <h2 className="mb-3 font-bold">Páginas</h2>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                   {pages.map((page, index) => (
-                    <article key={page.id} className={`rounded-xl border p-2 ${activePageIndex === index ? 'border-[#5B3E96] bg-[#ECE7F6]' : 'border-slate-200'}`} onClick={() => setActivePageIndex(index)}>
+                    <article
+                      key={page.id}
+                      draggable
+                      className={`rounded-xl border p-2 ${activePageIndex === index ? 'border-[#5B3E96] bg-[#ECE7F6]' : 'border-slate-200'}`}
+                      onClick={() => setActivePageIndex(index)}
+                      onDragStart={(event) => {
+                        event.dataTransfer.effectAllowed = 'move'
+                        event.dataTransfer.setData('text/plain', String(index))
+                      }}
+                      onDragOver={(event) => {
+                        if (!Array.from(event.dataTransfer.types).includes('Files')) event.preventDefault()
+                      }}
+                      onDrop={(event) => {
+                        if (Array.from(event.dataTransfer.types).includes('Files')) return
+                        event.preventDefault()
+                        event.stopPropagation()
+                        const fromIndex = Number(event.dataTransfer.getData('text/plain'))
+                        if (Number.isInteger(fromIndex)) reorderPage(fromIndex, index)
+                      }}
+                    >
                       <img src={page.url} alt={`Página ${index + 1}`} className="mb-2 aspect-[3/4] w-full rounded-md object-cover" />
-                      <div className="grid grid-cols-4 gap-1">
-                        <button type="button" aria-label="Mover a la izquierda" onClick={() => movePage(index, -1)} disabled={index === 0}><ArrowLeft size={16} /></button>
-                        <button type="button" aria-label="Mover a la derecha" onClick={() => movePage(index, 1)} disabled={index === pages.length - 1}><ArrowRight size={16} /></button>
+                      <div className="grid grid-cols-2 gap-1">
                         <button type="button" aria-label="Duplicar página" onClick={() => duplicatePage(page.id)}><Copy size={16} /></button>
                         <button type="button" aria-label="Eliminar página" onClick={() => removePage(page.id)}><Trash2 size={16} /></button>
                       </div>

@@ -37,7 +37,6 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 - Compartir por WhatsApp y otras apps
 - Hosting estático en GitHub Pages
 - Funciona offline tras la primera carga (PWA + Service Worker)
-- Backup/restore portable (JSON + Base64)
 
 ### 2.2 Fuera del alcance
 - Backend con sincronización en la nube
@@ -74,10 +73,10 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RF-01 | Acceso a cámara trasera vía `getUserMedia()` con `facingMode: "environment"` | Alta |
 | RF-02 | Vista previa en tiempo real con overlay de detección de bordes | Alta |
 | RF-03 | Detección automática de bordes del documento (4 puntos) | Alta |
-| RF-04 | Captura manual (botón) y captura automática (detecta estabilidad) | Alta |
+| RF-04 | Captura manual (botón) | Alta |
 | RF-05 | Modo multi-página: agregar N páginas (N ≥ 1) secuencialmente a un mismo documento | Alta |
-| RF-06 | Modo "pizarra": optimización para texto sobre fondo oscuro | Media |
-| RF-07 | Modo "ID / tarjeta": recorte a formato de documento de identidad | Media |
+| RF-06 | Retirado del alcance | — |
+| RF-07 | Retirado del alcance | — |
 | RF-08 | **Agregar desde galería**: `input type="file" accept="image/*" multiple` → funciona en Android (galería/archivos) y PC (explorador) | Alta |
 | RF-09 | **Drag & drop** de imágenes en PC (zona de drop con `ondragover`/`ondrop`) | Media |
 | RF-10 | Si la imagen ya viene bien enmarcada, ofrecer botón "Usar como está" (saltar detección de bordes) | Media |
@@ -187,14 +186,14 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RF-74 | Búsqueda por nombre, tag o contenido OCR | Media |
 | RF-75 | **Normalización de acentos en búsqueda**: `normalize('NFD').replace(/[\u0300-\u036f]/g, '')` antes de comparar | Media |
 
-### 4.10 Backup y restauración
+### 4.10 Backup y restauración (retirado del alcance)
 
 | ID | Requisito | Prioridad |
 |---|---|---|
-| RF-76 | **Exportar backup portable**: JSON con todos los documentos + OCR + prefs (blobs en Base64) | Media |
-| RF-77 | **Importar backup**: restaurar desde JSON portable. Reemplaza datos actuales (confirmar antes). | Media |
-| RF-78 | Versión del formato de backup (`version: 1`). Validar versión al importar. | Media |
-| RF-79 | **Crear copia para llevar**: insertar el JSON de backup en un `<script type="application/json">` dentro de un HTML portable autocontenido | Baja |
+| RF-76 | Retirado del alcance | — |
+| RF-77 | Retirado del alcance | — |
+| RF-78 | Retirado del alcance | — |
+| RF-79 | Retirado del alcance | — |
 
 ### 4.11 PWA
 
@@ -224,7 +223,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RNF-08 | Tamaño total del sitio (con WASM + 3 modelos OCR) | < 50 MB |
 | RNF-09 | OCR: usar `tessdata_fast` (modelos ~2 MB) para reducir CPU y RAM | — |
 | RNF-10 | Downscale imagen a ~1500 px antes del OCR | — |
-| RNF-11 | OpenCV.js y Tesseract.js en **Web Workers** (UI no se congela) | — |
+| RNF-11 | Detección geométrica, filtros y Tesseract.js en **Web Workers** (UI no se congela) | — |
 | RNF-12 | **Lazy load**: no cargar el motor OCR hasta que el usuario pulse "Reconocer texto" | — |
 | RNF-13 | Unir PDFs: limitar a 50 páginas por operación (evitar crash en 4 GB RAM) | — |
 
@@ -349,7 +348,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 │                                                                     │
 │  ┌──────────┐  ┌──────────────┐  ┌───────────────┐  ┌───────────┐  │
 │  │  React UI │  │  Web Worker  │  │  Web Worker   │  │   Worker  │  │
-│  │  (Vite)   │  │  (OpenCV.js) │  │  (Tesseract)  │  │ (PDF.js)  │  │
+│  │  (Vite)   │  │ (Detector CV)│  │  (Tesseract)  │  │ (PDF.js)  │  │
 │  └─────┬─────┘  └──────┬───────┘  └───────┬───────┘  └─────┬─────┘  │
 │        │               │                   │                │       │
 │  ┌─────▼───────────────▼───────────────────▼────────────────▼─────┐ │
@@ -391,14 +390,13 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 1. Usuario abre la URL → PWA carga (SW sirve assets cacheados si está offline)
 2. Al iniciar: indexarPendientes() → procesar OCR de documentos sin completar
 3. Usuario pulsa "Escanear" → getUserMedia() → vista previa + detección de bordes
-4. Captura (manual o auto) → OpenCV.js (Worker): homografía + filtro
+4. Captura manual → modal de mejora → detección de cuatro esquinas + homografía automática; si falla, conservar original e informar
 5. Usuario repite (N páginas) o agrega desde galería (input file / drag & drop)
 6. Usuario reordena / elimina / edita páginas
 7. (Opcional) Usuario pulsa "Reconocer texto" → Tesseract.js (Worker) → OCR
 8. (Opcional) Usuario anota, firma, marca de agua
 9. Usuario pulsa "Exportar" → showSaveFilePicker() → PDF / JPG / TXT / DOCX
 10. (Opcional) Usuario pulsa "Compartir" → navigator.share() → WhatsApp / Email / etc.
-11. (Opcional) Usuario pulsa "Backup" → JSON portable con Base64
 ```
 
 ### 8.2 Importación de documentos existentes
@@ -467,7 +465,7 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | ID | Criterio |
 |---|---|
 | CA-01 | Al abrir la URL en Chrome del A14, la app carga en < 5 s y la cámara se inicia en < 2 s |
-| CA-02 | Al apuntar a un documento, los bordes se detectan en tiempo real y la captura produce una imagen con perspectiva corregida |
+| CA-02 | Al capturar un documento, la detección de cuatro esquinas y la corrección por homografía se ejecutan automáticamente; si no se detecta, se conserva la imagen original y se informa |
 | CA-03 | Al aplicar un filtro (B/N, Auto, etc.), el resultado se visualiza en < 3 s |
 | CA-04 | Al ejecutar OCR en una página A4 con texto impreso en español, el resultado se muestra en < 8 s con > 90% de precisión |
 | CA-05 | El PDF exportado es abrible en cualquier lector, tiene la capa de texto OCR y la contraseña (si se configura) |
@@ -476,7 +474,7 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | CA-08 | El sitio pasa Lighthouse con ≥ 80 en Performance, Accessibility, Best Practices |
 | CA-09 | El repo tiene CI verde (lint + tests + build) en cada push a main |
 | CA-10 | Importar un PDF de 10 páginas con texto extraíble produce un documento en la biblioteca con texto buscable en < 5 s |
-| CA-11 | El backup JSON exportado se puede importar en otro dispositivo y restaura todos los documentos |
+| CA-11 | Retirado del alcance |
 | CA-12 | La búsqueda con acentos ("café") encuentra documentos que contienen "cafe" y viceversa |
 | CA-13 | Escanear 5 páginas con la cámara y pulsar "Guardar PDF" produce un PDF de 5 páginas en < 5 s |
 | CA-14 | Al pulsar "Compartir", el share sheet de Android muestra WhatsApp como opción y el PDF se entrega correctamente |
@@ -496,10 +494,10 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | Fase | Duración | Entregable |
 |---|---|---|
 | Fase 1: Base | 1 semana | Scaffold (Vite + React + TS + Tailwind), cámara, detección de bordes, captura, galería, drag & drop |
-| Fase 2: Procesamiento | 1 semana | OpenCV.js en Worker, filtros, recorte, rotación, multi-página, reordenar |
+| Fase 2: Procesamiento | 1 semana | Detección geométrica en Worker, filtros, recorte, rotación, multi-página, reordenar |
 | Fase 3: OCR + PDF | 1 semana | Tesseract.js, PDF searchable, exportar JPG/PDF/TXT, compartir (WhatsApp) |
 | Fase 4: Gestión + Import | 4 días | IndexedDB, biblioteca, carpetas, búsqueda, importar PDF/DOCX/XLSX, OCR de PDFs escaneados |
-| Fase 5: PDF Tools + Word | 4 días | Unir/dividir/extraer/rotar/comprimir, export DOCX con formato, backup/restore |
+| Fase 5: PDF Tools + Word | 4 días | Unir/dividir/extraer/rotar/comprimir, export DOCX con formato |
 | Fase 6: PWA + Polish | 3 días | Service Worker, manifest, offline, UX polish, accesibilidad, showSaveFilePicker() |
 | Fase 7: Tests + CI | 3 días | Vitest, GitHub Actions, Lighthouse, Renovate |
 | Total | ~6 semanas | App completa en GitHub Pages |
