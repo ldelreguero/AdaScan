@@ -49,6 +49,8 @@ function createCvWorker(): Worker {
 async function detectCornersFromBlob(blob: Blob): Promise<DetectedDocument | null> {
   const bitmap = await createBitmapFromBlob(blob)
   const worker = createCvWorker()
+  const isMobile = navigator.maxTouchPoints > 0 || window.matchMedia('(max-width: 767px)').matches
+  const maxDimension = isMobile ? 480 : 720
   return await new Promise((resolve, reject) => {
     let settled = false
     const timeout = window.setTimeout(() => fail(new Error('La detección de bordes tardó demasiado.')), 20000)
@@ -74,7 +76,7 @@ async function detectCornersFromBlob(blob: Blob): Promise<DetectedDocument | nul
     }
     worker.onerror = () => fail(new Error('No se pudo iniciar el detector de esquinas.'))
     try {
-      worker.postMessage({ type: 'detect', bitmap }, [bitmap])
+      worker.postMessage({ type: 'detect', bitmap, maxDimension }, [bitmap])
     } catch (error) {
       fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen al detector.'))
     }
@@ -84,6 +86,8 @@ async function detectCornersFromBlob(blob: Blob): Promise<DetectedDocument | nul
 async function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Promise<Blob> {
   const bitmap = await createBitmapFromBlob(blob)
   const worker = createCvWorker()
+  const isMobile = navigator.maxTouchPoints > 0 || window.matchMedia('(max-width: 767px)').matches
+  const maxDimension = isMobile ? 1600 : 2400
   return await new Promise((resolve, reject) => {
     let settled = false
     const timeout = window.setTimeout(() => fail(new Error('La corrección de perspectiva tardó demasiado.')), 20000)
@@ -109,7 +113,7 @@ async function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Pr
     }
     worker.onerror = () => fail(new Error('No se pudo iniciar la corrección de perspectiva.'))
     try {
-      worker.postMessage({ type: 'warp', bitmap, corners }, [bitmap])
+      worker.postMessage({ type: 'warp', bitmap, corners, maxDimension }, [bitmap])
     } catch (error) {
       fail(error instanceof Error ? error : new Error('No se pudo enviar la imagen para corregir.'))
     }
@@ -1336,6 +1340,18 @@ function App() {
             <div className="ada-panel overflow-hidden">
               <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
               <p className="px-3 pt-2 text-sm text-slate-600">La imagen se analizará automáticamente al capturarla o importarla. Si no se detecta la perspectiva, se aplicará una mejora automática sin guardar una copia original.</p>
+              <p className="px-3 pt-2 text-sm text-slate-600">
+                Si Android bloquea las capturas de pantalla, abrí el sitio en una pestaña normal del navegador.
+                {' '}
+                <a
+                  className="font-semibold text-[#5B3E96] underline"
+                  href="https://ldelreguero.github.io/AdaScan/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Abrir Ada Scan en el navegador
+                </a>
+              </p>
               <div className="p-3">
                 <div className="grid grid-cols-2 gap-2">
                   <button type="button" className="ada-primary min-h-11" onClick={stream ? capturePhoto : startCamera} disabled={isImprovingCapture}>

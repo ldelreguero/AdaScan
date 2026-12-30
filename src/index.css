@@ -343,3 +343,44 @@ button { cursor: pointer; }
     margin-bottom: 12px;
   }
 }
+
+@media (max-width: 767px) {
+  html, body, #root {
+    height: auto;
+    min-height: 100dvh;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .ada-app {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+
+  .ada-shell {
+    display: flex;
+    height: auto;
+    min-height: 100dvh;
+    flex-direction: column;
+    overflow: visible;
+    padding-bottom: 0;
+  }
+
+  .ada-shell > main {
+    height: auto;
+    min-height: calc(100dvh - 100px);
+    flex: 1 0 auto;
+    overflow: visible;
+  }
+
+  .ada-bottom-stack {
+    position: static;
+    bottom: auto;
+    left: auto;
+    width: 100%;
+    height: auto;
+    margin-top: 0;
+    transform: none;
+  }
+}

@@ -4,15 +4,15 @@ import { detectQuadrilateralCandidateFromEdges } from '../lib/documentDetection'
 
 interface CvPoint { x: number; y: number }
 type CvRequest =
-  | { type: 'detect'; bitmap: ImageBitmap }
-  | { type: 'warp'; bitmap: ImageBitmap; corners: CvPoint[] }
+  | { type: 'detect'; bitmap: ImageBitmap; maxDimension: number }
+  | { type: 'warp'; bitmap: ImageBitmap; corners: CvPoint[]; maxDimension: number }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value))
 }
 
-function detectCorners(bitmap: ImageBitmap): { corners: CvPoint[]; confidence: number } | null {
-  const scale = Math.min(1, 900 / Math.max(bitmap.width, bitmap.height))
+function detectCorners(bitmap: ImageBitmap, maxDimension: number): { corners: CvPoint[]; confidence: number } | null {
+  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
   const width = Math.max(80, Math.round(bitmap.width * scale))
   const height = Math.max(80, Math.round(bitmap.height * scale))
   const canvas = new OffscreenCanvas(width, height)
@@ -90,14 +90,22 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
   const { bitmap } = event.data
   try {
     if (event.data.type === 'detect') {
-      const detection = await detectCorners(bitmap)
+      const detection = await detectCorners(bitmap, event.data.maxDimension)
       self.postMessage({ ok: true, detection })
       return
     }
 
     const corners = event.data.corners
     if (corners.length !== 4) throw new Error('Se requieren cuatro bordes')
-    const [tl, tr, br, bl] = orderQuadrilateral(corners)
+    const scale = Math.min(1, event.data.maxDimension / Math.max(bitmap.width, bitmap.height))
+    const sourceWidth = Math.max(1, Math.round(bitmap.width * scale))
+    const sourceHeight = Math.max(1, Math.round(bitmap.height * scale))
+    const scaleX = sourceWidth / bitmap.width
+    const scaleY = sourceHeight / bitmap.height
+    const [tl, tr, br, bl] = orderQuadrilateral(corners.map((point) => ({
+      x: point.x * scaleX,
+      y: point.y * scaleY,
+    })))
     const width = Math.round(Math.max(
       Math.hypot(br.x - bl.x, br.y - bl.y),
       Math.hypot(tr.x - tl.x, tr.y - tl.y),
@@ -122,11 +130,11 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
       forward[6], forward[7], 1,
     ])
 
-    const sourceCanvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+    const sourceCanvas = new OffscreenCanvas(sourceWidth, sourceHeight)
     const sourceContext = sourceCanvas.getContext('2d', { willReadFrequently: true })
     if (!sourceContext) throw new Error('No se pudo preparar la perspectiva')
-    sourceContext.drawImage(bitmap, 0, 0)
-    const sourcePixels = sourceContext.getImageData(0, 0, bitmap.width, bitmap.height).data
+    sourceContext.drawImage(bitmap, 0, 0, sourceWidth, sourceHeight)
+    const sourcePixels = sourceContext.getImageData(0, 0, sourceWidth, sourceHeight).data
     const output = new OffscreenCanvas(width, height)
     const outputContext = output.getContext('2d')
     if (!outputContext) throw new Error('No se pudo generar la imagen')
@@ -139,18 +147,18 @@ self.onmessage = async (event: MessageEvent<CvRequest>) => {
         const sy = (inverse[3] * x + inverse[4] * y + inverse[5]) / denominator
         const outputIndex = (y * width + x) * 4
         if (!Number.isFinite(sx) || !Number.isFinite(sy)) throw new Error('La perspectiva detectada no es válida')
-        const sourceX = clamp(sx, 0, bitmap.width - 1)
-        const sourceY = clamp(sy, 0, bitmap.height - 1)
+        const sourceX = clamp(sx, 0, sourceWidth - 1)
+        const sourceY = clamp(sy, 0, sourceHeight - 1)
         const left = Math.floor(sourceX)
         const top = Math.floor(sourceY)
         const right = Math.min(left + 1, bitmap.width - 1)
         const bottom = Math.min(top + 1, bitmap.height - 1)
         const horizontal = sourceX - left
         const vertical = sourceY - top
-        const topLeft = (top * bitmap.width + left) * 4
-        const topRight = (top * bitmap.width + right) * 4
-        const bottomLeft = (bottom * bitmap.width + left) * 4
-        const bottomRight = (bottom * bitmap.width + right) * 4
+        const topLeft = (top * sourceWidth + left) * 4
+        const topRight = (top * sourceWidth + right) * 4
+        const bottomLeft = (bottom * sourceWidth + left) * 4
+        const bottomRight = (bottom * sourceWidth + right) * 4
         for (let channel = 0; channel < 3; channel += 1) {
           const upper = sourcePixels[topLeft + channel] * (1 - horizontal)
             + sourcePixels[topRight + channel] * horizontal
