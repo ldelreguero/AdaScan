@@ -20,6 +20,8 @@ export interface ImageResult {
   detection?: QuadrilateralDetection | null
   corrected?: boolean
   note?: string
+  /** Foto reducida sin modificar, para poder reajustar las esquinas. */
+  original?: { blob: Blob; width: number; height: number }
 }
 
 export type ImageResponse =

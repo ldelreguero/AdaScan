@@ -129,6 +129,20 @@ export function percentile(values: Float32Array, fraction: number): number {
   return sample[Math.min(sample.length - 1, Math.floor(sample.length * fraction))] ?? 0
 }
 
+/** Amplía el rango de fotos oscuras o con poco contraste. */
+export function normalizeContrast(channels: DocumentChannels): DocumentChannels {
+  const low = percentile(channels.luma, 0.02), high = percentile(channels.luma, 0.98)
+  const gain = Math.max(1, Math.min(2.5, 140 / Math.max(1, high - low)))
+  if (gain < 1.15) return channels
+  const scale = (plane: Float32Array, offset: number) => plane.map((value) => (value - offset) * gain)
+  return {
+    ...channels,
+    luma: scale(channels.luma, low),
+    redGreen: scale(channels.redGreen, 0),
+    yellowBlue: scale(channels.yellowBlue, 0),
+  }
+}
+
 /** Gradiente combinado de brillo y color, con bordes de un píxel y umbral adaptativo. */
 export function createGradientMap(channels: DocumentChannels): GradientMap {
   const { width, height, luma, redGreen, yellowBlue } = channels
@@ -160,7 +174,7 @@ export function createGradientMap(channels: DocumentChannels): GradientMap {
     }
   }
 
-  const threshold = Math.max(2.5, Math.min(14, percentile(magnitude, 0.97) * 0.25))
+  const threshold = Math.max(2, Math.min(10, percentile(magnitude, 0.97) * 0.2))
   const edges = new Uint8Array(luma.length)
   const offsets = [1, width + 1, width, width - 1]
   for (let y = 2; y < height - 2; y += 1) {

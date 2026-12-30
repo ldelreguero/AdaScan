@@ -75,8 +75,14 @@ export function warpPerspective(source: Uint8ClampedArray, sourceWidth: number, 
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1, o += 4) {
       const w = g * x + h * y + 1
-      const sx = Math.min(maxX, Math.max(0, (a * x + b * y + c) / w))
-      const sy = Math.min(maxY, Math.max(0, (d * x + e * y + f) / w))
+      const px = (a * x + b * y + c) / w, py = (d * x + e * y + f) / w
+      if (px < -2 || py < -2 || px > maxX + 2 || py > maxY + 2) {
+        // Zona de la hoja que quedó fuera de la foto.
+        data[o] = data[o + 1] = data[o + 2] = data[o + 3] = 255
+        continue
+      }
+      const sx = Math.min(maxX, Math.max(0, px))
+      const sy = Math.min(maxY, Math.max(0, py))
       const x0 = sx | 0, y0 = sy | 0
       const fx = sx - x0, fy = sy - y0
       const i00 = (y0 * sourceWidth + x0) * 4

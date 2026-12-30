@@ -74,14 +74,14 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 |---|---|---|
 | RF-01 | Acceso a cámara trasera vía `getUserMedia()` con `facingMode: "environment"` | Alta |
 | RF-02 | Vista previa en tiempo real sin un contorno inestable; la detección se ejecuta al capturar o importar | Alta |
-| RF-03 | Detección automática de cuatro bordes: eliminar el texto con cierre morfológico, separar el papel del fondo por brillo y color, y validar ángulos, proporciones y diferencia de tono en cada lado; si la confianza es baja, aplicar mejora automática sin guardar una copia original | Alta |
+| RF-03 | Detección automática de cuatro bordes: eliminar el texto con cierre morfológico, separar el papel del fondo por brillo y color, y validar ángulos, proporciones y diferencia de tono en cada lado; tolerar esquinas levemente fuera del cuadro; conservar la foto durante la edición para reajustar las esquinas | Alta |
 | RF-04 | Captura manual (botón) | Alta |
 | RF-05 | Modo multi-página: agregar N páginas (N ≥ 1) secuencialmente a un mismo documento | Alta |
 | RF-06 | Retirado del alcance | — |
 | RF-07 | Retirado del alcance | — |
 | RF-08 | **Agregar desde galería**: `input type="file" accept="image/*" multiple` → funciona en Android (galería/archivos) y PC (explorador) | Alta |
 | RF-09 | **Drag & drop** de imágenes en PC (zona de drop con `ondragover`/`ondrop`) *(parcial: solo en la pantalla de edición)* | Media |
-| RF-10 | Si no hay bordes con contraste/confianza suficiente, aplicar el filtro automático sin guardar una copia original y continuar la importación; informar si una imagen no pudo procesarse | Media |
+| RF-10 | Si no hay bordes con contraste/confianza suficiente, conservar la foto sin filtro, ofrecer el ajuste manual de esquinas y continuar la importación; informar si una imagen no pudo procesarse | Media |
 | RF-11 | ~~Mostrar miniaturas de las imágenes importadas antes de procesar, con opción de eliminar/reordenar~~ | Alta |
 | RF-12 | Permitir mezclar fuentes: páginas de cámara + páginas de galería en el mismo documento | Alta |
 
@@ -90,13 +90,13 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | ID | Requisito | Prioridad |
 |---|---|---|
 | RF-13 | Corrección automática de perspectiva (homografía) al capturar o importar imágenes, con remuestreo interpolado | Alta |
-| RF-14 | Filtro "Auto" (detección de tipo de documento + mejor filtro) *(parcial: elige entre B/N y Color según la saturación)* | Alta |
+| RF-14 | Filtro "Auto" (detección de tipo de documento + mejor filtro) *(parcial: aclara el papel y mejora contraste y nitidez conservando el color)* | Alta |
 | RF-15 | Filtro "B/N" (binarización adaptativa) | Alta |
 | RF-16 | Filtro "Grayscale" | Alta |
 | RF-17 | Filtro "Color" (mejora de contraste y nitidez) | Alta |
 | RF-18 | Filtro "Eliminación de sombras" | Alta |
 | RF-19 | Ajuste manual: brillo, contraste, saturación, nitidez | Media |
-| RF-20 | Recorte manual (drag handles sobre la imagen) | Alta |
+| RF-20 | Recorte manual (drag handles sobre la imagen) y ajuste manual de las cuatro esquinas para corregir la perspectiva | Alta |
 | RF-21 | Rotación en 90° (CW/CCW) | Alta |
 | RF-22 | Reordenar páginas (drag & drop) | Alta |
 | RF-23 | Eliminar / duplicar páginas | Alta |
@@ -143,7 +143,7 @@ Usuarios que necesitan escanear, editar, convertir y exportar documentos (recibo
 | RF-44 | ~~Exportar a **TXT** (texto OCR)~~ | Alta |
 | RF-45 | Exportar a **DOCX** con contenido de los escaneos, **respetando el formato lo más posible** (párrafos, negritas, tamaños relativos) *(parcial: texto OCR sin formato)* | Media |
 | RF-46 | Si el documento es imagen escaneada (sin texto): el DOCX contiene el texto OCR (sin formato) | Media |
-| RF-47 | Incluir imágenes originales como anexos al final del DOCX (opcional) *(parcial: las imágenes se incluyen siempre)* | Baja |
+| RF-47 | Casilla "Exportar como texto" en la exportación DOCX: desactivada incluye solo las imágenes; activada incluye solo el texto OCR | Baja |
 | RF-48 | ~~Exportar a **XLSX** (extracción tabular básica)~~ | Baja |
 | RF-49 | ~~Compresión de PDF (re-encode con calidad configurable)~~ | Media |
 | RF-50 | ~~Protección del PDF con contraseña (AES-256)~~ | Media |
@@ -395,7 +395,7 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 1. Usuario abre la URL → PWA carga (SW sirve assets cacheados si está offline)
 2. Al iniciar: indexarPendientes() → procesar OCR de documentos sin completar
 3. Usuario pulsa "Escanear" → getUserMedia() → vista previa
-4. Captura manual → modal de mejora → detección de cuatro esquinas + homografía automática; si falla, aplicar mejora automática y no guardar una copia del original
+4. Captura manual → modal de mejora → detección de cuatro esquinas + homografía automática; si falla, conservar la foto y abrir el ajuste manual de esquinas
 5. Usuario repite (N páginas) o agrega desde galería (input file / drag & drop)
 6. Usuario reordena / elimina / edita páginas
 7. (Opcional) Usuario pulsa "Reconocer texto" → Tesseract.js (Worker) → OCR
@@ -470,7 +470,7 @@ Principio clave: los datos del usuario (imágenes, OCR, documentos) nunca salen 
 | ID | Criterio |
 |---|---|
 | CA-01 | Al abrir la URL en Chrome del A14, la app carga en < 5 s y la cámara se inicia en < 2 s |
-| CA-02 | Al capturar un documento, la detección de cuatro esquinas y la corrección por homografía se ejecutan automáticamente; si no se detecta, se aplica una mejora automática sin guardar una copia original y se informa |
+| CA-02 | Al capturar un documento, la detección de cuatro esquinas y la corrección por homografía se ejecutan automáticamente; si no se detecta, se conserva la foto sin filtro y se ofrece ajustar las esquinas a mano |
 | CA-03 | Al aplicar un filtro (B/N, Auto, etc.), el resultado se visualiza en < 3 s |
 | CA-04 | Al ejecutar OCR en una página A4 con texto impreso en español, el resultado se muestra en < 8 s con > 90% de precisión |
 | CA-05 | El PDF exportado es abrible en cualquier lector, tiene la capa de texto OCR ~~y la contraseña (si se configura)~~ |

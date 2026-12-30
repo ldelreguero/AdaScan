@@ -9,6 +9,7 @@ import {
 import { db, type ScanDocument } from './db'
 import { normalizeSearch } from './lib/search'
 import { parsePageRange } from './lib/pdfRange'
+import CornerEditor, { type CornerSource } from './CornerEditor'
 import type { Corner as DetectedCorner } from './lib/corners'
 import type { QuadrilateralDetection as DetectedDocument } from './lib/documentDetection'
 import { runImageTask, runImageTaskForBlob } from './lib/imageWorkerClient'
@@ -26,6 +27,14 @@ interface PageItem {
   ocrText: string
   searchablePdf?: Uint8Array
   baseBlob: Blob
+  source?: CornerSource
+}
+
+interface ProcessedImage {
+  blob: Blob
+  corrected: boolean
+  note?: string
+  source?: CornerSource
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -40,10 +49,24 @@ function correctPerspectiveBlob(blob: Blob, corners: DetectedCorner[]): Promise<
   return runImageTaskForBlob(blob, { type: 'warp', corners })
 }
 
-async function improveImageAutomatically(blob: Blob): Promise<{ blob: Blob; corrected: boolean; note?: string }> {
+async function improveImageAutomatically(blob: Blob): Promise<ProcessedImage> {
   const result = await runImageTask(blob, { type: 'auto' })
   if (!result.blob) throw new Error('No se pudo procesar la imagen.')
-  return { blob: result.blob, corrected: Boolean(result.corrected) }
+  return {
+    blob: result.blob,
+    corrected: Boolean(result.corrected),
+    note: result.note,
+    source: result.original && {
+      ...result.original,
+      url: URL.createObjectURL(result.original.blob),
+      corners: result.detection?.corners ?? null,
+    },
+  }
+}
+
+function scrollToTop() {
+  window.scrollTo(0, 0)
+  document.querySelector('.ada-shell > main')?.scrollTo(0, 0)
 }
 
 function downloadBlobDirectly(blob: Blob, filename: string) {
@@ -150,6 +173,8 @@ function App() {
   const [isDragOver, setIsDragOver] = useState(false)
   const [filename, setFilename] = useState(`documento-${new Date().toISOString().slice(0, 10)}.pdf`)
   const [exportFormat, setExportFormat] = useState<'PDF' | 'DOCX'>('PDF')
+  const [docxAsText, setDocxAsText] = useState(false)
+  const [isExportingDocx, setIsExportingDocx] = useState(false)
   const [pdfSize, setPdfSize] = useState<'A4' | 'Oficio'>('A4')
   const [showIntro, setShowIntro] = useState(() => localStorage.getItem('ada-scan-intro') !== 'seen')
   const [pdfTool, setPdfTool] = useState('Unir')
@@ -165,7 +190,8 @@ function App() {
   const [cropTop, setCropTop] = useState(0)
   const [cropRight, setCropRight] = useState(100)
   const [cropBottom, setCropBottom] = useState(100)
-  const [detectedCorners, setDetectedCorners] = useState<DetectedCorner[] | null>(null)
+  const [cornerEdit, setCornerEdit] = useState<{ pageId: string; source: CornerSource; hint: string } | null>(null)
+  const [isCorrecting, setIsCorrecting] = useState(false)
   const cropDragRef = useRef<{ handle: string; rect: DOMRect } | null>(null)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('ada-scan-theme')
@@ -202,7 +228,6 @@ function App() {
     setCropTop(0)
     setCropRight(100)
     setCropBottom(100)
-    setDetectedCorners(null)
   }, [activePageIndex])
 
   useEffect(() => {
@@ -315,11 +340,11 @@ function App() {
 
       try {
         const result = await improveImageAutomatically(originalBlob)
-        addBlobs([result.blob])
+        addProcessed([result])
         setMessage(result.corrected
-          ? 'Captura mejorada automáticamente con la perspectiva corregida.'
-          : 'No encontré bordes confiables; apliqué mejora automática sin conservar la captura original.')
-        if (result.note) setMessage(`Apliqué una mejora automática sin corregir la perspectiva. ${result.note}`)
+          ? 'Perspectiva corregida automáticamente. Si hace falta, podés ajustar las esquinas.'
+          : 'No encontré bordes confiables. La foto quedó sin cambios.')
+        if (result.note) setMessage(`La foto quedó sin cambios. ${result.note}`)
       } catch (error) {
         const detail = error instanceof Error ? error.message : 'Error desconocido.'
         setMessage(`No pude mejorar la captura y no guardé la original. ${detail}`)
@@ -331,19 +356,27 @@ function App() {
     }
   }
 
-  function addBlobs(blobs: Blob[]) {
-    const items = blobs.flatMap((blob, index) => blob.type.startsWith('image/') ? [{
+  function addProcessed(results: ProcessedImage[]) {
+    const items: PageItem[] = results.map(({ blob, source }, index) => ({
       id: crypto.randomUUID(),
       name: `Página ${pages.length + index + 1}`,
       blob,
       url: URL.createObjectURL(blob),
       ocrText: '',
       baseBlob: blob,
-    }] : [])
+      source,
+    }))
     if (!items.length) return
+    const pending = results.findIndex((result) => !result.corrected && result.source)
     setPages((current) => [...current, ...items])
-    setActivePageIndex(pages.length + items.length - 1)
+    setActivePageIndex(pages.length + (pending >= 0 ? pending : items.length - 1))
+    setCornerEdit(pending >= 0 ? {
+      pageId: items[pending].id,
+      source: items[pending].source!,
+      hint: `${results[pending].note ?? 'No pude ubicar los bordes con seguridad.'} Arrastrá cada punto a una esquina del documento.`,
+    } : null)
     setSection('editar')
+    scrollToTop()
   }
 
   async function addImagesAutomatically(images: Blob[]) {
@@ -355,7 +388,7 @@ function App() {
 
     setIsImprovingCapture(true)
     setMessage('Analizando contraste y corrigiendo automáticamente las imágenes.')
-    const processed: Blob[] = []
+    const processed: ProcessedImage[] = []
     let correctedCount = 0
     let fallbackCount = 0
     let skippedCount = 0
@@ -365,7 +398,7 @@ function App() {
         if (images.length > 1) setProcessingStep(`Imagen ${index + 1} de ${images.length}`)
         try {
           const result = await improveImageAutomatically(original)
-          processed.push(result.blob)
+          processed.push(result)
           if (result.corrected) correctedCount += 1
           else fallbackCount += 1
           if (result.note && !firstError) firstError = result.note
@@ -375,8 +408,8 @@ function App() {
         }
       }
 
-      addBlobs(processed)
-      const summary = `Análisis automático finalizado: ${correctedCount} con perspectiva corregida; ${fallbackCount} con mejora automática sin conservar el original; ${skippedCount} omitida${skippedCount === 1 ? '' : 's'} por error.`
+      addProcessed(processed)
+      const summary = `Análisis automático finalizado: ${correctedCount} con perspectiva corregida; ${fallbackCount} sin cambios para ajustar a mano; ${skippedCount} omitida${skippedCount === 1 ? '' : 's'} por error.`
       setMessage(firstError ? `${summary} ${firstError}` : summary)
     } finally {
       setProcessingStep('')
@@ -523,7 +556,6 @@ function App() {
     setCropTop(0)
     setCropRight(100)
     setCropBottom(100)
-    setDetectedCorners(null)
     setMessage('Filtros y ajustes restablecidos.')
   }
 
@@ -566,53 +598,58 @@ function App() {
     setMessage('Página recortada.')
   }
 
-  async function detectDocumentBounds() {
+  async function openCornerEditor() {
     const page = pages[activePageIndex]
     if (!page) return
-    setDetectedCorners(null)
-    setMessage('Detectando cuatro esquinas...')
-    try {
-      const detection = await detectCornersFromBlob(page.blob)
-      if (!detection) {
-        setMessage('No encontré cuatro esquinas. Podés ajustar el recorte manual o usar la imagen como está.')
+    let source = page.source
+    if (!source) {
+      // Páginas abiertas desde la biblioteca: se trabaja sobre la imagen guardada.
+      setMessage('Detectando cuatro esquinas...')
+      try {
+        const bitmap = await createBitmapFromBlob(page.baseBlob)
+        const { width, height } = bitmap
+        bitmap.close()
+        const detection = await detectCornersFromBlob(page.baseBlob).catch(() => null)
+        source = { blob: page.baseBlob, url: URL.createObjectURL(page.baseBlob), width, height, corners: detection?.corners ?? null }
+      } catch (error) {
+        setMessage(error instanceof Error ? error.message : 'No pude abrir la imagen.')
         return
       }
-      setDetectedCorners(detection.corners)
-      setMessage(`Cuatro esquinas detectadas (${Math.round(detection.confidence * 100)}% de confianza). Revisá el contorno y aplicá la perspectiva.`)
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'No pude detectar los bordes.')
     }
+    setMessage('')
+    setCornerEdit({ pageId: page.id, source, hint: 'Arrastrá cada punto a una esquina del documento.' })
+    scrollToTop()
   }
 
-  async function applyPerspective() {
-    const page = pages[activePageIndex]
-    if (!page || !detectedCorners) return
-    await applyDetectedPerspective(detectedCorners)
-  }
-
-  async function applyDetectedPerspective(corners: DetectedCorner[]) {
-    const page = pages[activePageIndex]
-    if (!page) return
-    setMessage('Corrigiendo perspectiva.')
-    try {
-      const blob = await correctPerspectiveBlob(page.blob, corners)
-      setPages((current) => current.map((item, index) =>
-        index === activePageIndex ? { ...item, blob, url: URL.createObjectURL(blob), ocrText: '' } : item,
-      ))
-      setDetectedCorners(null)
-      setMessage('Perspectiva corregida.')
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : 'No pude corregir la perspectiva.')
-    }
-  }
-
-  function usePageAsIs() {
+  function replacePageBase(pageId: string, blob: Blob, source: CornerSource) {
+    setPages((current) => current.map((item) => item.id === pageId
+      ? { ...item, blob, baseBlob: blob, source, url: URL.createObjectURL(blob), ocrText: '', searchablePdf: undefined }
+      : item))
     setCropLeft(0)
     setCropTop(0)
     setCropRight(100)
     setCropBottom(100)
-    setDetectedCorners(null)
-    setMessage('Se usará la página como está.')
+    setCornerEdit(null)
+  }
+
+  async function applyPerspective(corners: DetectedCorner[]) {
+    if (!cornerEdit) return
+    setIsCorrecting(true)
+    try {
+      const blob = await correctPerspectiveBlob(cornerEdit.source.blob, corners)
+      replacePageBase(cornerEdit.pageId, blob, { ...cornerEdit.source, corners })
+      setMessage('Perspectiva corregida.')
+    } catch (error) {
+      setCornerEdit({ ...cornerEdit, hint: error instanceof Error ? error.message : 'No pude corregir la perspectiva.' })
+    } finally {
+      setIsCorrecting(false)
+    }
+  }
+
+  function keepOriginal() {
+    if (!cornerEdit) return
+    replacePageBase(cornerEdit.pageId, cornerEdit.source.blob, cornerEdit.source)
+    setMessage('Se usará la foto completa.')
   }
 
   async function rotateSelected(degrees: 90 | 270 | 180) {
@@ -625,11 +662,12 @@ function App() {
     ))
   }
 
-  async function runOcr() {
+  async function runOcr(onlyMissing = false): Promise<string[] | null> {
     if (!pages.length) {
       setOcrStatus('Agregá al menos una página para reconocer.')
-      return
+      return null
     }
+    const texts = pages.map((page) => page.ocrText)
     setOcrStatus(`Preparando OCR en ${language === 'spa' ? 'español' : language === 'eng' ? 'inglés' : 'portugués'}...`)
     try {
       for (const page of pages) {
@@ -671,8 +709,10 @@ function App() {
         })
       }
       for (let index = 0; index < pages.length; index += 1) {
+        if (onlyMissing && texts[index].trim()) continue
         setOcrStatus(`Procesando página ${index + 1} de ${pages.length}.`)
         const result = await worker.recognize(pages[index].url, {}, { pdf: true })
+        texts[index] = result.data.text
         setPages((current) => current.map((item, itemIndex) =>
           itemIndex === index ? {
             ...item,
@@ -683,8 +723,10 @@ function App() {
       }
       await worker.terminate()
       setOcrStatus('Reconocimiento completado.')
+      return texts
     } catch (error) {
       setOcrStatus(error instanceof Error ? error.message : 'No pude reconocer el texto.')
+      return null
     }
   }
 
@@ -759,32 +801,57 @@ function App() {
   }
 
   async function exportDocx() {
-    if (!pages.length) return
-    const { Document, Packer, Paragraph, TextRun, ImageRun } = await import('docx')
-    const children = []
-    for (let index = 0; index < pages.length; index += 1) {
-      const page = pages[index]
-      children.push(new Paragraph({
-        children: [new TextRun({ text: `Página ${index + 1}`, bold: true, size: 32 })],
-      }))
-      for (const line of page.ocrText.split('\n').filter(Boolean)) {
+    if (!pages.length || isExportingDocx) return
+    setIsExportingDocx(true)
+    try {
+      let texts = pages.map((page) => page.ocrText)
+      if (docxAsText) {
+        if (texts.some((text) => !text.trim())) {
+          const recognized = await runOcr(true)
+          if (!recognized) return
+          texts = recognized
+        }
+        if (!texts.some((text) => text.trim())) {
+          setOcrStatus('No encontré texto para exportar. Desmarcá la opción para exportar las imágenes.')
+          return
+        }
+      }
+      const { Document, Packer, Paragraph, TextRun, ImageRun, AlignmentType } = await import('docx')
+      const children = []
+      for (let index = 0; index < pages.length; index += 1) {
+        const page = pages[index]
+        if (docxAsText) {
+          const lines = texts[index].split('\n').map((line) => line.trim()).filter(Boolean)
+          lines.forEach((line, lineIndex) => children.push(new Paragraph({
+            pageBreakBefore: lineIndex === 0 && children.length > 0,
+            children: [new TextRun({ text: line, size: 24 })],
+          })))
+          continue
+        }
+        const bitmap = await createBitmapFromBlob(page.blob)
+        const scale = Math.min(600 / bitmap.width, 880 / bitmap.height)
+        const transformation = { width: Math.round(bitmap.width * scale), height: Math.round(bitmap.height * scale) }
+        bitmap.close()
+        const bytes = new Uint8Array(await page.blob.arrayBuffer())
         children.push(new Paragraph({
-          children: [new TextRun({ text: line, size: 24 })],
+          pageBreakBefore: index > 0,
+          alignment: AlignmentType.CENTER,
+          children: [new ImageRun({
+            data: bytes,
+            type: page.blob.type === 'image/png' ? 'png' : 'jpg',
+            transformation,
+          })],
         }))
       }
-      const bytes = new Uint8Array(await page.blob.arrayBuffer())
-      children.push(new Paragraph({
-        children: [new ImageRun({
-          data: bytes,
-          type: page.blob.type === 'image/png' ? 'png' : 'jpg',
-          transformation: { width: 320, height: 440 },
-        })],
-      }))
+      const document = new Document({ sections: [{ children }] })
+      const blob = await Packer.toBlob(document)
+      downloadBlobDirectly(blob, `${filename.replace(/\.[^.]+$/, '') || 'documento'}.docx`)
+      setMessage('DOCX generado.')
+    } catch (error) {
+      setOcrStatus(error instanceof Error ? `No pude generar el DOCX: ${error.message}` : 'No pude generar el DOCX.')
+    } finally {
+      setIsExportingDocx(false)
     }
-    const document = new Document({ sections: [{ children }] })
-    const blob = await Packer.toBlob(document)
-    downloadBlobDirectly(blob, `${filename.replace(/\.[^.]+$/, '') || 'documento'}.docx`)
-    setMessage('DOCX generado.')
   }
 
   async function shareExport() {
@@ -1174,7 +1241,7 @@ function App() {
             </div>
             <div className="ada-panel overflow-hidden">
               <video ref={videoRef} className="mx-auto h-[62dvh] max-h-[680px] w-full object-contain bg-[#1E2340]" muted playsInline aria-label="Vista previa completa de la cámara" />
-              <p className="px-3 pt-2 text-sm text-slate-600">La imagen se analizará automáticamente al capturarla o importarla. Si no se detecta la perspectiva, se aplicará una mejora automática sin guardar una copia original.</p>
+              <p className="px-3 pt-2 text-sm text-slate-600">Procurá que se vean las cuatro esquinas del documento. Los bordes se detectan al capturar o importar y después podés ajustarlos a mano.</p>
               <p className="px-3 pt-2 text-sm text-slate-600">
                 Si Android bloquea las capturas de pantalla, abrí el sitio en una pestaña normal del navegador.
                 {' '}
@@ -1243,7 +1310,17 @@ function App() {
                 </button>
               </div>
             </div>
-            {pages[activePageIndex] ? (
+            {pages[activePageIndex] && cornerEdit?.pageId === pages[activePageIndex].id ? (
+              <CornerEditor
+                key={cornerEdit.pageId}
+                source={cornerEdit.source}
+                hint={cornerEdit.hint}
+                busy={isCorrecting}
+                onApply={applyPerspective}
+                onKeepOriginal={keepOriginal}
+                onCancel={() => setCornerEdit(null)}
+              />
+            ) : pages[activePageIndex] ? (
               <div className="ada-panel mb-4 p-3 text-center">
                 <div className="relative inline-block max-w-full">
                   <img
@@ -1262,17 +1339,6 @@ function App() {
                     onPointerCancel={endCropDrag}
                     onLostPointerCapture={endCropDrag}
                   >
-                    {detectedCorners && imagePreviewRef.current && (
-                      <polygon
-                        points={detectedCorners.map((corner) => (
-                          `${corner.x / imagePreviewRef.current!.naturalWidth * 100},${corner.y / imagePreviewRef.current!.naturalHeight * 100}`
-                        )).join(' ')}
-                        fill="rgba(236,231,246,0.12)"
-                        stroke="#5B3E96"
-                        strokeWidth="0.8"
-                        strokeDasharray="2 1"
-                      />
-                    )}
                     <rect
                       x={cropLeft}
                       y={cropTop}
@@ -1308,6 +1374,9 @@ function App() {
                     ))}
                   </svg>
                 </div>
+                <button type="button" className="ada-secondary mt-4 min-h-11 w-full" onClick={openCornerEditor}>
+                  <ScanLine className="mr-2 inline" size={17} /> Ajustar esquinas y perspectiva
+                </button>
               </div>
             ) : (
               <div className="ada-panel mb-4 p-8 text-center">
@@ -1338,13 +1407,6 @@ function App() {
               <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={applyAdjustments} disabled={!pages.length}>Aplicar ajustes</button>
               <p className="mt-3 text-sm text-slate-600">Arrastrá las esquinas de la vista previa para definir el área.</p>
               <button type="button" className="ada-secondary mt-2 min-h-11 w-full" onClick={applyCrop} disabled={!pages.length}>Aplicar recorte</button>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <button type="button" className="ada-secondary min-h-11" onClick={detectDocumentBounds}>Detectar bordes</button>
-                <button type="button" className="ada-secondary min-h-11" onClick={usePageAsIs}>Usar como está</button>
-                {detectedCorners && (
-                  <button type="button" className="ada-primary col-span-2 min-h-11" onClick={applyPerspective}>Aplicar corrección de perspectiva</button>
-                )}
-              </div>
               {message && <p className="ada-status mt-3" role="status">{message}</p>}
             </div>
             {pages.length > 1 && (
@@ -1414,6 +1476,26 @@ function App() {
                     </button>
                   ))}
                 </div>
+                {exportFormat === 'DOCX' && (
+                  <div className="mt-3">
+                    <label className="flex min-h-11 cursor-pointer items-center gap-3">
+                      <input
+                        type="checkbox"
+                        className="h-5 w-5 shrink-0 accent-[#5B3E96]"
+                        checked={docxAsText}
+                        disabled={isExportingDocx}
+                        onChange={(event) => setDocxAsText(event.target.checked)}
+                        aria-describedby="docx-mode-hint"
+                      />
+                      Exportar como texto
+                    </label>
+                    <p id="docx-mode-hint" className="text-sm">
+                      {docxAsText
+                        ? 'El Word tendrá solo el texto reconocido. Si falta reconocerlo, se hará al guardar.'
+                        : 'El Word tendrá solo las imágenes de las páginas.'}
+                    </p>
+                  </div>
+                )}
               </fieldset>
               <fieldset className="mb-4">
                 <legend className="mb-2 font-bold">Tamaño de página</legend>
@@ -1438,9 +1520,9 @@ function App() {
                   <option value="por">Portugués</option>
                 </select>
               </label>
-              <button type="button" className="ada-secondary mb-2 min-h-11 w-full" onClick={runOcr} disabled={!pages.length}>Reconocer texto</button>
+              <button type="button" className="ada-secondary mb-2 min-h-11 w-full" onClick={() => runOcr()} disabled={!pages.length || isExportingDocx}>Reconocer texto</button>
               {ocrStatus && <p className="ada-status mb-3" role="status">{ocrStatus}</p>}
-              <button type="button" className="ada-primary mb-2 min-h-12 w-full" onClick={exportSelectedFormat} disabled={!pages.length}><Download className="mr-2 inline" size={18} /> Guardar</button>
+              <button type="button" className="ada-primary mb-2 min-h-12 w-full" onClick={exportSelectedFormat} disabled={!pages.length || isExportingDocx}><Download className="mr-2 inline" size={18} /> {isExportingDocx ? 'Generando DOCX…' : 'Guardar'}</button>
               <button type="button" className="ada-secondary mb-2 min-h-12 w-full" onClick={saveDocument} disabled={!pages.length}><Files className="mr-2 inline" size={18} /> Guardar en biblioteca</button>
               <button type="button" className="ada-secondary min-h-12 w-full" onClick={shareExport} disabled={!pages.length}><Share2 className="mr-2 inline" size={18} /> Compartir</button>
               <p className="mt-3 text-sm text-slate-600">Al compartir, el archivo sale de este equipo.</p>

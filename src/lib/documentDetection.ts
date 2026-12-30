@@ -1,6 +1,6 @@
 import { orderQuadrilateral, type Corner } from './corners'
 import {
-  CHROMA_WEIGHT, createGradientMap, percentile, removeText, toDocumentChannels,
+  CHROMA_WEIGHT, createGradientMap, normalizeContrast, percentile, removeText, toDocumentChannels,
   type DocumentChannels, type GradientMap,
 } from './adaptiveEdges'
 
@@ -11,20 +11,22 @@ export interface QuadrilateralDetection {
 
 interface Line { nx: number; ny: number; rho: number }
 interface ScoredLine extends Line { angle: number; votes: number }
-interface SideEvidence { support: number; contrast: number; fit: number }
-interface Candidate { corners: Corner[]; confidence: number; score: number; area: number }
+interface SideEvidence { support: number; contrast: number; fit: number; visible: number; outside: number[] }
+interface Candidate { corners: Corner[]; confidence: number; score: number; area: number; partial: boolean }
 
 const DEG = Math.PI / 180
-const MIN_AREA = 0.12
-const MAX_AREA = 0.97
-const MAX_ANGLE_DEVIATION = 35 * DEG
-const MAX_OPPOSITE_ANGLE = 32 * DEG
-const MAX_OPPOSITE_RATIO = 1.8
-const MAX_ASPECT = 4
-const MIN_SIDE_CONTRAST = 7
-const MIN_SIDE_SUPPORT = 0.6
-const MIN_MEAN_SUPPORT = 0.78
-const MIN_CONFIDENCE = 0.8
+const MIN_AREA = 0.1
+const MAX_AREA = 1.1
+const OUTSIDE_MARGIN = 0.12
+const MAX_ANGLE_DEVIATION = 40 * DEG
+const MAX_OPPOSITE_ANGLE = 38 * DEG
+const MAX_OPPOSITE_RATIO = 2.2
+const MAX_ASPECT = 4.5
+const MIN_SIDE_CONTRAST = 6
+const MIN_SIDE_SUPPORT = 0.45
+const MIN_MEAN_SUPPORT = 0.68
+const MIN_CONFIDENCE = 0.65
+const MIN_VISIBLE = 0.4
 
 export const DETECTION_MAX_DIMENSION = 400
 
@@ -75,8 +77,8 @@ function quadFromLines(lines: Line[]): Corner[] | null {
 
 /** Devuelve el área relativa si la figura puede ser una hoja fotografiada, o 0 si no. */
 export function plausibleQuadArea(corners: Corner[], width: number, height: number): number {
-  const marginX = width * 0.015
-  const marginY = height * 0.015
+  const marginX = width * OUTSIDE_MARGIN
+  const marginY = height * OUTSIDE_MARGIN
   for (const point of corners) {
     if (point.x < -marginX || point.x > width + marginX || point.y < -marginY || point.y > height + marginY) return 0
   }
@@ -331,7 +333,7 @@ function findLines(gradient: GradientMap, width: number, height: number): Scored
       return Math.abs(other.rho - (flipped ? -peak.rho : peak.rho)) < separation
     })
     if (!duplicate) kept.push(peak)
-    if (kept.length === 20) break
+    if (kept.length === 24) break
   }
   return kept.map(({ t, rho, votes }) => ({
     nx: cos[t], ny: sin[t], rho: rho + cos[t] * cx + sin[t] * cy, angle: t * DEG, votes,
@@ -353,12 +355,29 @@ function lineQuads(gradient: GradientMap, width: number, height: number): Corner
       if (Math.abs(da - db) >= minGap) pairs.push([a, b])
     }
   }
-  const limited = pairs.slice(0, 45)
+  pairs.sort((p, q) => (q[0].votes + q[1].votes) - (p[0].votes + p[1].votes))
+  const limited = pairs.slice(0, 40)
+  // Un lado de la hoja puede quedar fuera del cuadro: se prueba con el borde de la imagen.
+  const frame: ScoredLine[] = [
+    { nx: 1, ny: 0, rho: 0, angle: 0, votes: 0 },
+    { nx: 1, ny: 0, rho: width - 1, angle: 0, votes: 0 },
+    { nx: 0, ny: 1, rho: 0, angle: Math.PI / 2, votes: 0 },
+    { nx: 0, ny: 1, rho: height - 1, angle: Math.PI / 2, votes: 0 },
+  ]
+  for (const line of lines.slice(0, 10)) {
+    for (const edge of frame) {
+      if (angleBetween(line.angle, edge.angle) > 20 * DEG) continue
+      const gap = Math.abs(edge.rho - edge.nx * width / 2 - edge.ny * height / 2
+        - Math.sign(edge.nx * line.nx + edge.ny * line.ny) * (line.rho - line.nx * width / 2 - line.ny * height / 2))
+      if (gap > Math.min(width, height) * 0.45) limited.push([line, edge])
+    }
+  }
   const quads: Corner[][] = []
   for (let i = 0; i < limited.length; i += 1) {
     for (let j = i + 1; j < limited.length; j += 1) {
       const [a, b] = limited[i], [c, d] = limited[j]
-      if (angleBetween(a.angle, c.angle) < 55 * DEG) continue
+      if (!b.votes && !d.votes) continue
+      if (angleBetween(a.angle, c.angle) < 50 * DEG) continue
       const quad = quadFromLines([a, c, b, d])
       if (quad) quads.push(quad)
     }
@@ -382,17 +401,23 @@ function measureSide(a: Corner, b: Corner, channels: DocumentChannels, gradient:
   const offset = Math.max(3, Math.max(width, height) * 0.012)
   const samples = 48
   const diffs: number[][] = []
+  const minPeak = Math.max(1.2, gradient.threshold * 0.5)
   let located = 0
   let fit = 0
+  let visible = 0
+  const outside: number[] = []
   for (let s = 0; s < samples; s += 1) {
     const t = (0.06 + 0.88 * (s / (samples - 1))) * length
     const x = a.x + dx * t, y = a.y + dy * t
     const inner = pixelIndex(x + nx * offset, y + ny * offset, width, height)
     const outer = pixelIndex(x - nx * offset, y - ny * offset, width, height)
-    if (inner < 0 || outer < 0) continue
+    if (inner < 0 || outer < 0 || pixelIndex(x, y, width, height) < 0) continue
+    visible += 1
     const inner2 = pixelIndex(x + nx * offset * 1.8, y + ny * offset * 1.8, width, height)
     const outer2 = pixelIndex(x - nx * offset * 1.8, y - ny * offset * 1.8, width, height)
     const i2 = inner2 < 0 ? inner : inner2, o2 = outer2 < 0 ? outer : outer2
+    const outer3 = pixelIndex(x - nx * offset * 4, y - ny * offset * 4, width, height)
+    outside.push(outer3 < 0 ? o2 : outer3)
     const diff = [
       (luma[inner] + luma[i2] - luma[outer] - luma[o2]) / 2,
       (redGreen[inner] + redGreen[i2] - redGreen[outer] - redGreen[o2]) / 2 * CHROMA_WEIGHT,
@@ -405,67 +430,130 @@ function measureSide(a: Corner, b: Corner, channels: DocumentChannels, gradient:
       luma[inner3] - luma[i2], (redGreen[inner3] - redGreen[i2]) * CHROMA_WEIGHT, (yellowBlue[inner3] - yellowBlue[i2]) * CHROMA_WEIGHT,
     )
     let peak = 0
-    for (let k = -2; k <= 2; k += 1) {
+    let center = 0
+    for (let k = -4; k <= 4; k += 1) {
       const index = pixelIndex(x + nx * k, y + ny * k, width, height)
       if (index < 0) continue
       const alignment = Math.abs(Math.cos(gradient.angle[index]) * nx + Math.sin(gradient.angle[index]) * ny)
-      if (alignment > 0.85) peak = Math.max(peak, gradient.magnitude[index])
+      if (alignment <= 0.8) continue
+      peak = Math.max(peak, gradient.magnitude[index])
+      if (Math.abs(k) <= 1) center = Math.max(center, gradient.magnitude[index])
     }
-    if (peak >= Math.max(1.5, gradient.threshold * 0.6)) {
+    if (peak >= minPeak) {
       located += 1
-      fit += gradient.magnitude[pixelIndex(x, y, width, height)] / peak
+      fit += center / peak
     }
-    if (magnitude >= MIN_SIDE_CONTRAST && drift < magnitude * 0.8 && peak >= Math.max(1.5, gradient.threshold * 0.6)) {
+    if (magnitude >= MIN_SIDE_CONTRAST && drift < magnitude && peak >= minPeak) {
       diffs.push([...diff, magnitude])
     }
   }
-  if (!diffs.length) return { support: 0, contrast: 0, fit: 0 }
+  if (!diffs.length) return { support: 0, contrast: 0, fit: 0, visible: visible / samples, outside }
   const reference = [0, 1, 2].map((c) => median(diffs.map((d) => d[c])))
   const referenceLength = Math.hypot(reference[0], reference[1], reference[2]) || 1
   const consistent = diffs.filter((d) => (d[0] * reference[0] + d[1] * reference[1] + d[2] * reference[2]) / (d[3] * referenceLength) > 0.3).length
   // Se tolera que parte del fondo cambie de tono, pero no una mayoría incoherente.
-  const support = (consistent + 0.5 * (diffs.length - consistent)) / samples
-  return { support: Math.min(support, located / samples), contrast: median(diffs.map((d) => d[3])), fit: Math.min(1, fit / samples) }
+  const support = (consistent + 0.6 * (diffs.length - consistent)) / visible
+  return {
+    support: Math.min(support, located / visible),
+    contrast: median(diffs.map((d) => d[3])),
+    fit: Math.min(1, fit / visible),
+    visible: visible / samples,
+    outside,
+  }
 }
 
 /** Descarte rápido antes de refinar: cada lado necesita algún cambio de tono. */
 function hasRoughContrast(corners: Corner[], channels: DocumentChannels): boolean {
   const { width, height, luma, redGreen, yellowBlue } = channels
   const offset = Math.max(width, height) * 0.025
+  let hidden = 0
   for (let index = 0; index < 4; index += 1) {
     const a = corners[index], b = corners[(index + 1) % 4]
     const length = distance(a, b)
     const ox = -(b.y - a.y) / length * offset, oy = (b.x - a.x) / length * offset
-    let hits = 0
+    let hits = 0, visible = 0
     for (let s = 1; s <= 12; s += 1) {
       const x = a.x + (b.x - a.x) * s / 13, y = a.y + (b.y - a.y) * s / 13
       const i = pixelIndex(x + ox, y + oy, width, height), o = pixelIndex(x - ox, y - oy, width, height)
-      if (i >= 0 && o >= 0 && Math.hypot(luma[i] - luma[o], (redGreen[i] - redGreen[o]) * CHROMA_WEIGHT,
+      if (i < 0 || o < 0) continue
+      visible += 1
+      if (Math.hypot(luma[i] - luma[o], (redGreen[i] - redGreen[o]) * CHROMA_WEIGHT,
         (yellowBlue[i] - yellowBlue[o]) * CHROMA_WEIGHT) >= MIN_SIDE_CONTRAST * 0.8) hits += 1
     }
-    if (hits < 5) return false
+    if (visible < 4) {
+      hidden += 1
+      if (hidden > 1) return false
+    } else if (hits < visible * 0.3) return false
   }
   return true
+}
+
+function interiorSamples(corners: Corner[], { width, height }: DocumentChannels, margin = 0.08): number[] {
+  const [tl, tr, br, bl] = corners
+  const samples: number[] = []
+  const step = (1 - 2 * margin) / 12
+  for (let u = margin; u <= 1 - margin + 1e-6; u += step) {
+    for (let v = margin; v <= 1 - margin + 1e-6; v += step) {
+      const x = (tl.x * (1 - u) + tr.x * u) * (1 - v) + (bl.x * (1 - u) + br.x * u) * v
+      const y = (tl.y * (1 - u) + tr.y * u) * (1 - v) + (bl.y * (1 - u) + br.y * u) * v
+      const i = pixelIndex(x, y, width, height)
+      if (i >= 0) samples.push(i)
+    }
+  }
+  return samples
+}
+
+function interiorTone(corners: Corner[], channels: DocumentChannels): number[] {
+  const samples = interiorSamples(corners, channels, 0.04)
+  return [channels.luma, channels.redGreen, channels.yellowBlue].map((plane) => median(samples.map((i) => plane[i])))
+}
+
+/** Fracción del interior con un tono parecido al dominante. */
+function interiorCoherence(corners: Corner[], channels: DocumentChannels): number {
+  const { luma, redGreen, yellowBlue } = channels
+  const samples = interiorSamples(corners, channels)
+  if (!samples.length) return 0
+  const a = median(samples.map((i) => redGreen[i])), b = median(samples.map((i) => yellowBlue[i]))
+  const l = median(samples.map((i) => luma[i]))
+  // La luminancia se tolera más que el color por las sombras.
+  return samples.filter((i) => Math.hypot((redGreen[i] - a) * 2.5, (yellowBlue[i] - b) * 2.5, (luma[i] - l) * 0.6) < 45).length / samples.length
 }
 
 function evaluate(corners: Corner[], channels: DocumentChannels, gradient: GradientMap): Candidate | null {
   const area = plausibleQuadArea(corners, channels.width, channels.height)
   if (!area) return null
   const sides: SideEvidence[] = []
+  let hidden = 0
   for (let index = 0; index < 4; index += 1) {
     const side = measureSide(corners[index], corners[(index + 1) % 4], channels, gradient)
+    if (side.visible < MIN_VISIBLE) {
+      hidden += 1
+      if (hidden > 1) return null
+      continue
+    }
     if (side.support < MIN_SIDE_SUPPORT) return null
     sides.push(side)
   }
-  const mean = sides.reduce((sum, side) => sum + side.support, 0) / 4
+  const average = (pick: (side: SideEvidence) => number) => sides.reduce((sum, side) => sum + pick(side), 0) / sides.length
+  const mean = average((side) => side.support)
   if (mean < MIN_MEAN_SUPPORT) return null
   const weakest = Math.min(...sides.map((side) => side.support))
-  const contrast = sides.reduce((sum, side) => sum + clamp01(Math.log(side.contrast / MIN_SIDE_CONTRAST) / Math.log(10)), 0) / 4
-  const confidence = clamp01(0.6 * mean + 0.4 * weakest)
-  if (confidence < MIN_CONFIDENCE) return null
-  const fit = sides.reduce((sum, side) => sum + side.fit, 0) / 4
-  const score = confidence * (0.6 + 0.4 * contrast) * (0.7 + 0.3 * fit) * Math.sqrt(area)
-  return { corners, confidence, score, area }
+  const contrast = average((side) => clamp01(Math.log(Math.max(side.contrast, MIN_SIDE_CONTRAST) / MIN_SIDE_CONTRAST) / Math.log(10)))
+  const confidence = clamp01(0.65 * mean + 0.35 * weakest)
+  const coherence = interiorCoherence(corners, channels)
+  const partial = hidden > 0
+  const reliable = partial
+    ? area > 0.3 && weakest >= 0.7 && mean >= 0.8 && coherence >= 0.6
+    : confidence >= MIN_CONFIDENCE && (coherence >= 0.7 || confidence >= 0.85)
+  if (!reliable) return null
+  const coverage = average((side) => side.visible)
+  // Si más allá de un lado sigue habiendo papel, probablemente es un corte interno.
+  const [l, a, b] = interiorTone(corners, channels)
+  const leak = sides.reduce((sum, side) => sum + side.outside.filter((i) =>
+    Math.hypot(channels.luma[i] - l, (channels.redGreen[i] - a) * 2, (channels.yellowBlue[i] - b) * 2) < 18).length / side.outside.length, 0)
+  const score = confidence * confidence * (0.6 + 0.4 * contrast) * (0.7 + 0.3 * average((side) => side.fit))
+    * (0.7 + 0.3 * coherence) * (0.6 + 0.4 * coverage) * Math.sqrt(area) / (1 + leak)
+  return { corners, confidence, score, area, partial }
 }
 
 function sampleMagnitude(magnitude: Float32Array, x: number, y: number, width: number): number {
@@ -488,7 +576,7 @@ function refine(corners: Corner[], gradient: GradientMap, width: number, height:
     const points: Array<{ t: number; k: number }> = []
     for (let t = length * 0.08; t < length * 0.92; t += 3) {
       let best = 0, bestK = 0, sum = 0, weighted = 0
-      for (let k = -reach; k <= reach; k += 0.5) {
+      for (let k = -reach; k <= reach; k += 1) {
         const x = a.x + dx * t + nx * k, y = a.y + dy * t + ny * k
         if (x < 0 || y < 0 || x >= width - 1 || y >= height - 1) continue
         const i = Math.round(y) * width + Math.round(x)
@@ -540,35 +628,47 @@ function contains(outer: Corner[], inner: Corner[], tolerance: number): boolean 
 
 /**
  * Detecta las cuatro esquinas de un documento en una imagen RGBA reducida.
- * Devuelve null cuando ninguna figura supera todas las validaciones.
+ * Las esquinas pueden quedar un poco fuera de la imagen.
+ * Devuelve null cuando ninguna figura supera las validaciones.
  */
 export function detectDocument(pixels: Uint8ClampedArray | Uint8Array, width: number, height: number): QuadrilateralDetection | null {
   if (width < 40 || height < 40 || pixels.length !== width * height * 4) return null
   const size = Math.max(width, height)
-  const channels = removeText(toDocumentChannels(pixels, width, height), Math.max(2, Math.round(size * 0.012)))
+  const channels = normalizeContrast(removeText(toDocumentChannels(pixels, width, height), Math.max(2, Math.round(size * 0.012))))
   const gradient = createGradientMap(channels)
 
   const seen: Corner[][] = []
-  const candidates: Candidate[] = []
+  const all: Candidate[] = []
   const raw = [...segmentationQuads(channels), ...lineQuads(gradient, width, height)]
   for (const quad of raw) {
     if (!plausibleQuadArea(quad, width, height) || !hasRoughContrast(quad, channels)) continue
     if (seen.some((other) => other.every((p, i) => distance(p, quad[i]) < size * 0.01))) continue
+    if (seen.length >= 160) break
     seen.push(quad)
     const refined = refine(refine(quad, gradient, width, height), gradient, width, height, 0.008)
     const candidate = evaluate(refined, channels, gradient)
-    if (candidate) candidates.push(candidate)
+    if (candidate) all.push(candidate)
   }
+  all.sort((a, b) => b.score - a.score)
+  const complete = all.filter((c) => !c.partial)
+  const partial = all.filter((c) => c.partial)
+  // Una hoja cortada por el cuadro solo gana si contiene a la figura completa encontrada.
+  const enclosing = complete.length
+    ? partial.filter((c) => c.area > complete[0].area * 1.25 && c.score > complete[0].score
+      && contains(c.corners, complete[0].corners, size * 0.03))
+    : []
+  const candidates = enclosing.length ? enclosing : complete.length ? complete : partial
   if (!candidates.length) return null
-  candidates.sort((a, b) => b.score - a.score)
   let best = candidates[0]
   // Un recuadro dentro de la hoja también parece un documento: se prefiere la figura que lo contiene.
+  const inner = best
+  const innerTone = interiorTone(inner.corners, channels)
   for (const candidate of candidates) {
-    if (candidate.area > best.area * 1.15 && candidate.confidence >= 0.8
-      && contains(candidate.corners, best.corners, size * 0.03)) best = candidate
+    if (candidate.area > best.area * 1.15 && candidate.confidence >= Math.max(0.8, inner.confidence - 0.08)
+      && contains(candidate.corners, inner.corners, size * 0.03)) {
+      const tone = interiorTone(candidate.corners, channels)
+      if (Math.hypot(tone[0] - innerTone[0], tone[1] - innerTone[1], tone[2] - innerTone[2]) < 30) best = candidate
+    }
   }
-  return {
-    corners: best.corners.map((p) => ({ x: Math.max(0, Math.min(width - 1, p.x)), y: Math.max(0, Math.min(height - 1, p.y)) })),
-    confidence: best.confidence,
-  }
+  return { corners: best.corners, confidence: best.confidence }
 }

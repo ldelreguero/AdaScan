@@ -58,16 +58,16 @@ async function handle({ source, task }: ImageRequest): Promise<ImageResult> {
         note = `Falló la detección automática: ${error instanceof Error ? error.message : 'error desconocido.'}`
       }
       const image = readPixels(bitmap, width, height)
+      const original = { blob: await encode(image), width, height }
       if (detection) {
         try {
           const out = warpPerspective(image.data, width, height, detection.corners)
-          return { blob: await encode(new ImageData(out.data, out.width, out.height), 0.95), corrected: true, detection }
+          return { blob: await encode(new ImageData(out.data, out.width, out.height), 0.95), corrected: true, detection, original }
         } catch (error) {
           note = `Falló la corrección de perspectiva: ${error instanceof Error ? error.message : 'error desconocido.'}`
         }
       }
-      applyImageFilter(image.data, width, height, 'Auto')
-      return { blob: await encode(image), corrected: false, detection: null, note }
+      return { blob: original.blob, corrected: false, detection, note, original }
     }
 
     const image = readPixels(bitmap, width, height)

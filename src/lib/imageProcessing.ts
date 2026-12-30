@@ -114,20 +114,13 @@ export function applyImageFilter(
   height: number,
   filter: ImageFilter,
 ): void {
-  let selectedFilter = filter
-  if (filter === 'Auto') {
-    let saturation = 0
-    let samples = 0
-    for (let index = 0; index < pixels.length; index += 4 * 16) {
-      const maximum = Math.max(pixels[index], pixels[index + 1], pixels[index + 2])
-      const minimum = Math.min(pixels[index], pixels[index + 1], pixels[index + 2])
-      saturation += maximum === 0 ? 0 : (maximum - minimum) / maximum
-      samples += 1
-    }
-    selectedFilter = saturation / Math.max(1, samples) < 0.14 ? 'Blanco y negro' : 'Color'
-  }
-
-  if (selectedFilter === 'Blanco y negro') {
+  const selectedFilter = filter
+  if (selectedFilter === 'Auto') {
+    // Aclara el papel y empareja la luz conservando los colores.
+    applyShadowRemoval(pixels, width, height)
+    applyColorEnhancement(pixels)
+    applySharpening(pixels, width, height, 0.6)
+  } else if (selectedFilter === 'Blanco y negro') {
     applyAdaptiveBlackWhite(pixels, width, height)
   } else if (selectedFilter === 'Grises') {
     for (let index = 0; index < pixels.length; index += 4) {

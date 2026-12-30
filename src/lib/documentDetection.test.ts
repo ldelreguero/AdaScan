@@ -64,6 +64,11 @@ describe('detectDocument', () => {
     expectCorners(render(() => [230, 200, 140], skewed, [204, 204, 204]), skewed)
   })
 
+  it('finds a page with one corner outside the photo', () => {
+    const cut: Pt[] = [[50, 40], [200, 60], [255, 270], [30, 280]]
+    expectCorners(render(() => [70, 70, 70], cut), cut)
+  })
+
   it('returns nothing when there is no document', () => {
     expect(detectDocument(render(() => [128, 128, 128], null), W, H)).toBeNull()
     expect(detectDocument(render((x) => [60 + x / 2, 60 + x / 2, 60 + x / 2], null), W, H)).toBeNull()
